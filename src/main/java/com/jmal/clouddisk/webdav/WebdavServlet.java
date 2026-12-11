@@ -16,8 +16,6 @@
  */
 package com.jmal.clouddisk.webdav;
 
-import jakarta.servlet.DispatcherType;
-import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -44,8 +42,6 @@ import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 import java.io.*;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -290,13 +286,17 @@ public class WebdavServlet extends DefaultServlet {
     @Override
     protected void service(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
 
+        if (!WebdavPath.isDirectRequest(req)) {
+            resp.sendError(WebdavStatus.SC_FORBIDDEN);
+            return;
+        }
+        if (!WebdavPath.isCanonicalSource(req)) {
+            resp.sendError(WebdavStatus.SC_BAD_REQUEST);
+            return;
+        }
         final String path = getRelativePath(req);
-
-        // Error page check needs to come before special path check since
-        // custom error pages are often located below WEB-INF so they are
-        // not directly accessible.
-        if (req.getDispatcherType() == DispatcherType.ERROR) {
-            doGet(req, resp);
+        if (!WebdavPath.isOwner(path, req.getUserPrincipal())) {
+            resp.sendError(WebdavStatus.SC_FORBIDDEN);
             return;
         }
 
@@ -311,6 +311,9 @@ public class WebdavServlet extends DefaultServlet {
         }
 
         final String method = req.getMethod();
+        if (filterRequest(req, resp, method, path)) {
+            return;
+        }
 
         if (debug > 0) {
             log("[" + method + "] " + path);
@@ -328,6 +331,13 @@ public class WebdavServlet extends DefaultServlet {
                 // DefaultServlet processing
                     super.service(req, resp);
         }
+    }
+
+
+    /** Optional application filtering, after checking the resource path and its owner. */
+    protected boolean filterRequest(HttpServletRequest req, HttpServletResponse resp, String method, String path)
+            throws IOException {
+        return false;
     }
 
 
@@ -368,24 +378,8 @@ public class WebdavServlet extends DefaultServlet {
 
     @Override
     protected String getRelativePath(HttpServletRequest request, boolean allowEmptyPath) {
-        String pathInfo;
-
-        if (request.getAttribute(RequestDispatcher.INCLUDE_REQUEST_URI) != null) {
-            // For includes, get the info from the attributes
-            pathInfo = (String) request.getAttribute(RequestDispatcher.INCLUDE_PATH_INFO);
-        } else {
-            pathInfo = request.getPathInfo();
-        }
-
-        StringBuilder result = new StringBuilder();
-        if (pathInfo != null) {
-            result.append(pathInfo);
-        }
-        if (result.isEmpty()) {
-            result.append('/');
-        }
-
-        return result.toString();
+        String pathInfo = request.getPathInfo();
+        return pathInfo == null || pathInfo.isEmpty() ? "/" : pathInfo;
     }
 
 
@@ -587,12 +581,10 @@ public class WebdavServlet extends DefaultServlet {
 
                     String[] entries = resources.list(currentPath);
                     for (String entry : entries) {
-                        String newPath = currentPath;
-                        if (!(newPath.endsWith("/"))) {
-                            newPath += "/";
+                        String newPath = WebdavPath.childPath(currentPath, entry);
+                        if (newPath != null) {
+                            stackBelow.addFirst(newPath);
                         }
-                        newPath += entry;
-                        stackBelow.addFirst(newPath);
                     }
 
                     // Displaying the lock-null resources present in that
@@ -832,7 +824,7 @@ public class WebdavServlet extends DefaultServlet {
             return;
         }
 
-        copyResource(req, resp);
+        copyResource(req, resp, getRelativePath(req));
     }
 
 
@@ -858,9 +850,15 @@ public class WebdavServlet extends DefaultServlet {
 
         String path = getRelativePath(req);
 
-        if (copyResource(req, resp)) {
-            deleteResource(path, req, resp, false);
+        String destinationPath = copyResource(req, resp, path);
+        if (destinationPath != null && deleteResource(path, req, resp, false)) {
+            onMoveCompleted(path, destinationPath);
         }
+    }
+
+    /** Called only after both the authorized copy and source deletion succeeded. */
+    protected void onMoveCompleted(String sourcePath, String destinationPath) {
+        // Optional application bookkeeping.
     }
 
 
@@ -1093,21 +1091,27 @@ public class WebdavServlet extends DefaultServlet {
                 Iterator<LockInfo> collectionLocksIterator = collectionLocks.iterator();
                 while (collectionLocksIterator.hasNext()) {
                     LockInfo currentLock = collectionLocksIterator.next();
+                    if (!WebdavPath.isSameOrDescendant(currentLock.path, lock.path)) {
+                        continue;
+                    }
                     if (currentLock.hasExpired()) {
                         collectionLocksIterator.remove();
                         continue;
                     }
-                    if (currentLock.path.startsWith(lock.path) && (currentLock.isExclusive() || lock.isExclusive())) {
+                    if (currentLock.isExclusive() || lock.isExclusive()) {
                         // A child collection of this collection is locked
                         lockPaths.add(currentLock.path);
                     }
                 }
                 for (LockInfo currentLock : resourceLocks.values()) {
+                    if (!WebdavPath.isSameOrDescendant(currentLock.path, lock.path)) {
+                        continue;
+                    }
                     if (currentLock.hasExpired()) {
                         resourceLocks.remove(currentLock.path);
                         continue;
                     }
-                    if (currentLock.path.startsWith(lock.path) && (currentLock.isExclusive() || lock.isExclusive())) {
+                    if (currentLock.isExclusive() || lock.isExclusive()) {
                         // A child resource of this collection is locked
                         lockPaths.add(currentLock.path);
                     }
@@ -1407,9 +1411,12 @@ public class WebdavServlet extends DefaultServlet {
         Iterator<LockInfo> collectionLockList = collectionLocks.iterator();
         while (collectionLockList.hasNext()) {
             lock = collectionLockList.next();
+            if (!WebdavPath.isSameOrDescendant(path, lock.path)) {
+                continue;
+            }
             if (lock.hasExpired()) {
                 collectionLockList.remove();
-            } else if (path.startsWith(lock.path)) {
+            } else {
                 boolean tokenMatch = false;
                 for (String token : lock.tokens) {
                     if (ifHeader.contains(token)) {
@@ -1428,89 +1435,24 @@ public class WebdavServlet extends DefaultServlet {
 
 
     /**
-     * Copy a resource.
-     *
-     * @param req  Servlet request
-     * @param resp Servlet response
-     *
-     * @return boolean true if the copy is successful
-     *
-     * @throws IOException If an IO error occurs
+     * Copy a resource. Returns the authorized destination path on success, or null after setting an error response.
      */
-    private boolean copyResource(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+    private String copyResource(HttpServletRequest req, HttpServletResponse resp, String path) throws IOException {
+        String destinationPath = WebdavPath.destination(req, resp);
+        if (destinationPath == null) {
+            return null;
+        }
+        if (!WebdavPath.isOwner(destinationPath, req.getUserPrincipal()) || isSpecialPath(destinationPath) ||
+                WebdavPath.isSameOrDescendant(destinationPath, path) || WebdavPath.isSameOrDescendant(path, destinationPath)) {
+            resp.sendError(WebdavStatus.SC_FORBIDDEN);
+            return null;
+        }
 
-        // Check the source exists
-        String path = getRelativePath(req);
+        // Check both mapped paths before any resource lookup, overwrite or write.
         WebResource source = resources.getResource(path);
         if (!source.exists()) {
             resp.sendError(WebdavStatus.SC_NOT_FOUND);
-            return false;
-        }
-
-        // Parsing destination header
-        // See RFC 4918
-        String destinationHeader = req.getHeader("Destination");
-
-        if (destinationHeader == null || destinationHeader.isEmpty()) {
-            resp.sendError(WebdavStatus.SC_BAD_REQUEST);
-            return false;
-        }
-
-        URI destinationUri;
-        try {
-            destinationUri = new URI(destinationHeader);
-        } catch (URISyntaxException e) {
-            resp.sendError(WebdavStatus.SC_BAD_REQUEST);
-            return false;
-        }
-
-        String destinationPath = destinationUri.getPath();
-
-        // Destination isn't allowed to use '.' or '..' segments
-        if (!destinationPath.equals(RequestUtil.normalize(destinationPath))) {
-            resp.sendError(WebdavStatus.SC_BAD_REQUEST);
-            return false;
-        }
-
-        if (destinationUri.isAbsolute()) {
-            // Scheme and host need to match
-            if (!req.getScheme().equals(destinationUri.getScheme()) ||
-                    !req.getServerName().equals(destinationUri.getHost())) {
-                resp.sendError(WebdavStatus.SC_FORBIDDEN);
-                return false;
-            }
-        }
-
-        // Cross-context operations aren't supported
-        String reqContextPath = req.getContextPath();
-        if (!destinationPath.startsWith(reqContextPath + "/")) {
-            resp.sendError(WebdavStatus.SC_FORBIDDEN);
-            return false;
-        }
-
-        // Remove context path & servlet path
-        destinationPath = destinationPath.substring(reqContextPath.length() + req.getServletPath().length());
-
-        if (debug > 0) {
-            log("Dest path :" + destinationPath);
-        }
-
-        // Check destination path to protect special subdirectories
-        if (isSpecialPath(destinationPath)) {
-            resp.sendError(WebdavStatus.SC_FORBIDDEN);
-            return false;
-        }
-
-        if (destinationPath.equals(path)) {
-            resp.sendError(WebdavStatus.SC_FORBIDDEN);
-            return false;
-        }
-
-        // Check src / dest are not sub-dirs of each other
-        if (destinationPath.startsWith(path) && destinationPath.charAt(path.length()) == '/' ||
-                path.startsWith(destinationPath) && path.charAt(destinationPath.length()) == '/') {
-            resp.sendError(WebdavStatus.SC_FORBIDDEN);
-            return false;
+            return null;
         }
 
         boolean overwrite = true;
@@ -1521,20 +1463,17 @@ public class WebdavServlet extends DefaultServlet {
 
         // Overwriting the destination
         WebResource destination = resources.getResource(destinationPath);
+        boolean destinationExists = destination.exists();
         if (overwrite) {
             // Delete destination resource, if it exists
-            if (destination.exists()) {
-                if (!deleteResource(destinationPath, req, resp, true)) {
-                    return false;
-                }
-            } else {
-                resp.setStatus(WebdavStatus.SC_CREATED);
+            if (destinationExists && !deleteResource(destinationPath, req, resp, false)) {
+                return null;
             }
         } else {
             // If the destination exists, then it's a conflict
-            if (destination.exists()) {
+            if (destinationExists) {
                 resp.sendError(WebdavStatus.SC_PRECONDITION_FAILED);
-                return false;
+                return null;
             }
         }
 
@@ -1550,11 +1489,11 @@ public class WebdavServlet extends DefaultServlet {
             } else {
                 sendReport(resp, errorList);
             }
-            return false;
+            return null;
         }
 
         // Copy was successful
-        if (destination.exists()) {
+        if (destinationExists) {
             resp.setStatus(WebdavStatus.SC_NO_CONTENT);
         } else {
             resp.setStatus(WebdavStatus.SC_CREATED);
@@ -1564,7 +1503,7 @@ public class WebdavServlet extends DefaultServlet {
         // the destination path
         lockNullResources.remove(destinationPath);
 
-        return true;
+        return destinationPath;
     }
 
 
@@ -1596,24 +1535,19 @@ public class WebdavServlet extends DefaultServlet {
 
             String[] entries = resources.list(source);
             for (String entry : entries) {
-                String childDest = dest;
-                if (!childDest.equals("/")) {
-                    childDest += "/";
+                String childSrc = WebdavPath.childPath(source, entry);
+                if (childSrc == null) {
+                    errorList.put(source, WebdavStatus.SC_FORBIDDEN);
+                    continue;
                 }
-                childDest += entry;
-                String childSrc = source;
-                if (!childSrc.equals("/")) {
-                    childSrc += "/";
-                }
-                childSrc += entry;
-                copyResource(errorList, childSrc, childDest);
+                copyResource(errorList, childSrc, WebdavPath.childPath(dest, entry));
             }
         } else if (sourceResource.isFile()) {
             WebResource destResource = resources.getResource(dest);
-            if (!destResource.exists() && !destResource.getWebappPath().endsWith("/")) {
-                int lastSlash = destResource.getWebappPath().lastIndexOf('/');
+            if (!destResource.exists() && !dest.endsWith("/")) {
+                int lastSlash = dest.lastIndexOf('/');
                 if (lastSlash > 0) {
-                    String parent = destResource.getWebappPath().substring(0, lastSlash);
+                    String parent = dest.substring(0, lastSlash);
                     WebResource parentResource = resources.getResource(parent);
                     if (!parentResource.isDirectory()) {
                         errorList.put(source, WebdavStatus.SC_CONFLICT);
@@ -1635,6 +1569,8 @@ public class WebdavServlet extends DefaultServlet {
                 }
             } catch (IOException e) {
                 log(sm.getString("webdavservlet.inputstreamclosefail", source), e);
+                errorList.put(source, WebdavStatus.SC_INTERNAL_SERVER_ERROR);
+                return false;
             }
         } else {
             errorList.put(source, WebdavStatus.SC_INTERNAL_SERVER_ERROR);
@@ -1752,11 +1688,11 @@ public class WebdavServlet extends DefaultServlet {
         String[] entries = resources.list(path);
 
         for (String entry : entries) {
-            String childName = path;
-            if (!childName.equals("/")) {
-                childName += "/";
+            String childName = WebdavPath.childPath(path, entry);
+            if (childName == null) {
+                errorList.put(path, WebdavStatus.SC_FORBIDDEN);
+                continue;
             }
-            childName += entry;
 
             if (isLocked(childName, ifHeader + lockTokenHeader)) {
 
@@ -2131,7 +2067,7 @@ public class WebdavServlet extends DefaultServlet {
         }
 
         for (LockInfo currentLock : collectionLocks) {
-            if (path.startsWith(currentLock.path)) {
+            if (WebdavPath.isSameOrDescendant(path, currentLock.path)) {
                 if (!wroteStart) {
                     wroteStart = true;
                     generatedXML.writeElement("D", "lockdiscovery", XMLWriter.OPENING);
