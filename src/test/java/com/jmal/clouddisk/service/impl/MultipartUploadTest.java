@@ -3,11 +3,13 @@ package com.jmal.clouddisk.service.impl;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IFileDAO;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
 import com.jmal.clouddisk.model.UploadResponse;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -25,7 +27,9 @@ import static org.mockito.Mockito.*;
 
 class MultipartUploadTest {
 
-    @TempDir Path root;
+    @TempDir Path sandbox;
+    private Path root;
+    private Path outside;
     private FileProperties properties;
     private MultipartUpload service;
     private CommonFileService common;
@@ -36,6 +40,8 @@ class MultipartUploadTest {
 
     @BeforeEach
     void init() throws IOException {
+        root = Files.createDirectory(sandbox.resolve("storage"));
+        outside = Files.createDirectory(sandbox.resolve("outside"));
         properties = new FileProperties();
         properties.setRootDir(root.toString());
         common = mock(CommonFileService.class);
@@ -49,16 +55,24 @@ class MultipartUploadTest {
 
     @ParameterizedTest
     @NullAndEmptySource
-    @ValueSource(strings = {" ", ".", "..", "../other", "nested/identifier", "nested\\identifier", "/absolute",
+    @ValueSource(strings = {" ", ".", "..", "../other", "nested/identifier", "nested\\identifier",
             "D:drive", "%2e%2e", "x\0y"})
     void invalidIdentifiersHaveNoSideEffects(String identifier) throws IOException {
         UploadApiParamDTO upload = upload(identifier);
         Path existing = Files.writeString(root.resolve("alice/dest/example.txt"), "original");
         List<Path> original = tree();
-        assertThrows(CommonException.class, () -> save(upload, 1, "abc"));
-        assertThrows(CommonException.class, () -> service.checkChunk(upload));
-        assertThrows(CommonException.class, () -> service.mergeFile(upload));
+        assertRejected(upload, 1);
         assertEquals("original", Files.readString(existing));
+        assertEquals(original, tree());
+        verifyNoInteractions(userFiles, files, oss, logs);
+    }
+
+    @Test
+    void absoluteIdentifierDoesNotTouchOutsideDirectory() throws IOException {
+        Path sentinel = Files.writeString(outside.resolve("sentinel"), "unchanged");
+        List<Path> original = tree();
+        assertRejected(upload(outside.toAbsolutePath().toString()), 1);
+        assertEquals("unchanged", Files.readString(sentinel));
         assertEquals(original, tree());
         verifyNoInteractions(userFiles, files, oss, logs);
     }
@@ -122,37 +136,72 @@ class MultipartUploadTest {
         verifyNoInteractions(userFiles, logs);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"", "alice", "alice/" + MultipartUpload.PARTS_DIRECTORY})
+    void rejectsLinkedChunkAncestors(String linkedPath) throws IOException {
+        Path link = root.resolve(properties.getChunkFileDir()).resolve(linkedPath);
+        Files.createDirectories(link.getParent());
+        Files.createSymbolicLink(link, outside);
+        List<Path> original = tree();
+        assertRejected(upload("6-example"), 1);
+        assertEquals(original, tree());
+        try (var paths = Files.list(outside)) {
+            assertEquals(0, paths.count());
+        }
+        verifyNoInteractions(userFiles, files, oss, logs);
+    }
+
     @Test
-    void rejectsLinksAtChunkRootSessionAndPart() throws IOException {
+    void rejectsLinkedSession() throws IOException {
         UploadApiParamDTO upload = upload("6-example");
-        Path outside = Files.createDirectory(root.resolve("outside"));
-        Path chunkRoot = chunkRoot("alice");
-        Files.createDirectories(chunkRoot.getParent());
-        Files.createSymbolicLink(chunkRoot, outside);
-        assertThrows(CommonException.class, () -> save(upload, 1, "abc"));
-        assertThrows(CommonException.class, () -> service.checkChunk(upload));
-        assertThrows(CommonException.class, () -> service.mergeFile(upload));
-        Files.delete(chunkRoot);
         save(upload, 1, "abc");
         Path session = session();
-        Path parked = Files.move(session, root.resolve("outside/session"));
+        Path parked = Files.move(session, outside.resolve("session"));
         Files.createSymbolicLink(session, parked);
-        assertThrows(CommonException.class, () -> save(upload, 2, "def"));
-        assertThrows(CommonException.class, () -> service.checkChunk(upload));
-        assertThrows(CommonException.class, () -> service.mergeFile(upload));
-        assertFalse(Files.exists(parked.resolve("2")));
-        Files.delete(session);
-        Files.move(parked, session);
-
-        Path sentinel = Files.writeString(outside.resolve("sentinel"), "unchanged");
-        Files.createSymbolicLink(session.resolve("2"), sentinel);
         List<Path> original = tree();
-        assertThrows(CommonException.class, () -> save(upload, 2, "def"));
-        assertThrows(CommonException.class, () -> service.checkChunk(upload));
-        assertThrows(CommonException.class, () -> service.mergeFile(upload));
+        assertRejected(upload, 2);
+        assertEquals("abc", Files.readString(parked.resolve("1")));
+        assertEquals("2", Files.readString(parked.resolve(".total")));
+        assertFalse(Files.exists(parked.resolve("2")));
+        assertEquals(original, tree());
+        verifyNoInteractions(userFiles, files, oss, logs);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2", ".total"})
+    void rejectsLinkedPartOrMetadata(String name) throws IOException {
+        UploadApiParamDTO upload = upload("6-example");
+        save(upload, 1, "abc");
+        Path sentinel = Files.writeString(outside.resolve("sentinel"), "unchanged");
+        Path entry = session().resolve(name);
+        Files.deleteIfExists(entry);
+        Files.createSymbolicLink(entry, sentinel);
+        List<Path> original = tree();
+        assertRejected(upload, 2);
         assertEquals("unchanged", Files.readString(sentinel));
         assertEquals(original, tree());
-        verifyNoInteractions(userFiles, logs);
+        verifyNoInteractions(userFiles, oss, logs);
+    }
+
+    @Test
+    void cleanupRejectsSessionLinkPresentAfterRegistration() throws IOException {
+        UploadApiParamDTO upload = upload("6-example");
+        save(upload, 1, "abc");
+        save(upload, 2, "def");
+        Path session = session();
+        Path parked = outside.resolve("session");
+        doAnswer(call -> {
+            Files.move(session, parked);
+            Files.createSymbolicLink(session, parked);
+            return null;
+        }).when(logs).syncAddLogFileOperation(eq("alice"), anyString(), anyString());
+
+        assertParameterError(() -> service.mergeFile(upload));
+        assertEquals("abcdef", Files.readString(root.resolve("alice/dest/example.txt")));
+        assertTrue(Files.isSymbolicLink(session));
+        assertEquals("abc", Files.readString(parked.resolve("1")));
+        assertEquals("def", Files.readString(parked.resolve("2")));
+        assertEquals("2", Files.readString(parked.resolve(".total")));
     }
 
     @Test
@@ -181,12 +230,22 @@ class MultipartUploadTest {
         assertEquals("video", Files.readString(video.resolve("video.txt")));
     }
 
+    private void assertRejected(UploadApiParamDTO upload, int part) {
+        assertParameterError(() -> save(upload, part, "abc"));
+        assertParameterError(() -> service.checkChunk(upload));
+        assertParameterError(() -> service.mergeFile(upload));
+    }
+
+    private static void assertParameterError(Executable operation) {
+        assertEquals(ExceptionType.PARAMETERS_VALUE.getCode(), assertThrows(CommonException.class, operation).getCode());
+    }
+
     private Path chunkRoot(String username) {
         return root.resolve(properties.getChunkFileDir()).resolve(username).resolve(MultipartUpload.PARTS_DIRECTORY);
     }
 
     private List<Path> tree() throws IOException {
-        try (var paths = Files.walk(root)) {
+        try (var paths = Files.walk(sandbox)) {
             return paths.sorted().toList();
         }
     }

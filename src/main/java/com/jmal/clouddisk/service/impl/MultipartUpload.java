@@ -77,10 +77,10 @@ public class MultipartUpload {
         Path root = storageRoot();
         localTarget(root, target, upload.getUsername());
         Path session = sessionPath(root, target, identifier);
-        synchronized (lock(root.resolve(session))) {
-            Path directory = UploadPaths.local(root, session, true);
+        synchronized (lock(session)) {
+            Path directory = sessionDirectory(root, session);
             Integer expected = expectedParts(directory, total);
-            Path chunk = UploadPaths.local(directory, Path.of(number.toString()), false);
+            Path chunk = partFile(directory, number);
             boolean exists = UploadPaths.attributes(chunk) != null;
             Integer count = partCounts.getIfPresent(directory);
             if (count == null || expected == null) {
@@ -117,8 +117,8 @@ public class MultipartUpload {
         }
         Path root = storageRoot();
         Path session = sessionPath(root, target, identifier);
-        synchronized (lock(root.resolve(session))) {
-            Path directory = UploadPaths.local(root, session, true);
+        synchronized (lock(session)) {
+            Path directory = sessionDirectory(root, session);
             Path output = localTarget(root, target, upload.getUsername());
             Integer total = expectedParts(directory, upload.getTotalChunks());
             if (total == null) {
@@ -128,7 +128,7 @@ public class MultipartUpload {
             if (parts.size() != total) {
                 throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
             }
-            return mergeLocal(upload, target, output, directory, parts);
+            return mergeLocal(upload, root, target, output, directory, parts);
         }
     }
 
@@ -162,8 +162,8 @@ public class MultipartUpload {
             }
             Path root = storageRoot();
             Path session = sessionPath(root, target, identifier);
-            synchronized (lock(root.resolve(session))) {
-                Path directory = UploadPaths.local(root, session, true);
+            synchronized (lock(session)) {
+                Path directory = sessionDirectory(root, session);
                 Path output = localTarget(root, target, upload.getUsername());
                 String parent = commonFileService.getUserDirectory(userRelativePath(target.getParent()));
                 if (fileDAO.existsByUserIdAndPathAndMd5(upload.getUserId(), parent, identifier)) {
@@ -174,7 +174,7 @@ public class MultipartUpload {
                     partCounts.put(directory, parts.size());
                     response.setResume(parts);
                     if (parts.size() == total) {
-                        mergeLocal(upload, target, output, directory, parts);
+                        mergeLocal(upload, root, target, output, directory, parts);
                     }
                 }
             }
@@ -183,14 +183,14 @@ public class MultipartUpload {
         return response;
     }
 
-    private UploadResponse mergeLocal(UploadApiParamDTO upload, Path target, Path output, Path directory,
-                                      List<Integer> parts) throws IOException {
+    private UploadResponse mergeLocal(UploadApiParamDTO upload, Path root, Path target, Path output,
+                                      Path directory, List<Integer> parts) throws IOException {
         Path staged = Files.createTempFile(directory, ".assembled-", ".tmp");
         try {
             long size = 0;
             try (OutputStream out = Files.newOutputStream(staged, LinkOption.NOFOLLOW_LINKS)) {
                 for (int part : parts) {
-                    Path chunk = UploadPaths.under(directory, Path.of(Integer.toString(part)));
+                    Path chunk = partFile(directory, part);
                     try (InputStream input = Files.newInputStream(chunk, LinkOption.NOFOLLOW_LINKS)) {
                         size += input.transferTo(out);
                     }
@@ -210,20 +210,29 @@ public class MultipartUpload {
         commonUserFileService.createFile(upload.getUsername(), registered, null, null);
         logService.syncAddLogFileOperation(upload.getUsername(), userRelativePath(target), "上传文件");
 
-        // Delete only known chunks after publication and registration have succeeded.
+        cleanSession(root, directory, parts);
+        UploadResponse response = new UploadResponse();
+        response.setUpload(true);
+        return response;
+    }
+
+    private void cleanSession(Path root, Path directory, List<Integer> parts) throws IOException {
+        // Recheck the session after registration before deleting only the known entries.
         partCounts.invalidate(directory);
+        sessionDirectory(root, directory);
+        List<Path> entries = new ArrayList<>(parts.size() + 1);
         for (int part : parts) {
-            Files.delete(UploadPaths.under(directory, Path.of(Integer.toString(part))));
+            entries.add(partFile(directory, part));
         }
-        Files.delete(UploadPaths.under(directory, Path.of(PART_COUNT_FILE)));
+        entries.add(partCountFile(directory));
+        for (Path entry : entries) {
+            Files.delete(entry);
+        }
         try {
             Files.delete(directory);
         } catch (DirectoryNotEmptyException ignored) {
             // Never recursively delete unrecognized entries, even in the dedicated namespace.
         }
-        UploadResponse response = new UploadResponse();
-        response.setUpload(true);
-        return response;
     }
 
     private static void publish(Path staged, Path output) throws IOException {
@@ -271,7 +280,7 @@ public class MultipartUpload {
     }
 
     private static Integer expectedParts(Path directory, Integer requested) throws IOException {
-        Path metadata = UploadPaths.local(directory, Path.of(PART_COUNT_FILE), false);
+        Path metadata = partCountFile(directory);
         if (UploadPaths.attributes(metadata) == null) {
             return null;
         }
@@ -314,9 +323,20 @@ public class MultipartUpload {
         Path chunkRoot = UploadPaths.under(root, Path.of(fileProperties.getChunkFileDir()));
         Path userChunkRoot = UploadPaths.under(chunkRoot, target.getName(0));
         Path multipartRoot = UploadPaths.under(userChunkRoot, Path.of(PARTS_DIRECTORY));
-        // Disk state and locks are scoped by owner and exact normalized destination as well as identifier.
-        Path session = UploadPaths.under(multipartRoot, Path.of(DigestUtil.sha256Hex(target + "\0" + identifier)));
-        return root.relativize(session);
+        // Keep the existing on-disk key as one direct child of the user's multipart root.
+        return UploadPaths.under(multipartRoot, Path.of(DigestUtil.sha256Hex(target + "\0" + identifier)));
+    }
+
+    private static Path sessionDirectory(Path root, Path session) throws IOException {
+        return UploadPaths.local(root, root.relativize(session), true);
+    }
+
+    private static Path partFile(Path directory, int number) throws IOException {
+        return UploadPaths.local(directory, Path.of(Integer.toString(number)), false);
+    }
+
+    private static Path partCountFile(Path directory) throws IOException {
+        return UploadPaths.local(directory, Path.of(PART_COUNT_FILE), false);
     }
 
     private static Object lock(Path session) {
