@@ -1,7 +1,6 @@
 package com.jmal.clouddisk.controller.rest;
 
 import com.jmal.clouddisk.annotation.LogOperatingFun;
-import com.jmal.clouddisk.annotation.Permission;
 import com.jmal.clouddisk.interceptor.AuthInterceptor;
 import com.jmal.clouddisk.model.LogOperation;
 import com.jmal.clouddisk.model.rbac.ConsumerDTO;
@@ -57,7 +56,6 @@ public class AuthController {
     @Operation(summary = "校验旧密码")
     @PostMapping("/valid-old-pass")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    @Permission("sys:user:list")
     public ResponseResult<Object> validOldPass(@RequestBody ConsumerDTO consumerDTO) {
         return authService.validOldPass(consumerDTO.getId(), consumerDTO.getPassword());
     }

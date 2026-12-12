@@ -64,6 +64,8 @@ public class AuthServiceImpl implements IAuthService {
 
     private final SettingService settingService;
 
+    private final OldPasswordAttemptLimiter oldPasswordAttemptLimiter;
+
     public String loginError() {
         return messageUtil.getMessage("login.error");
     }
@@ -240,17 +242,25 @@ public class AuthServiceImpl implements IAuthService {
     }
 
     @Override
-    public ResponseResult<Object> validOldPass(String userId, String password) {
-        ConsumerDO user = userService.userInfoById(userId);
-        if (user == null) {
-            return ResultUtil.warning(loginError());
-        } else {
-            String userPassword = user.getPassword();
-            if (!CharSequenceUtil.isBlank(password) && PasswordHash.validatePassword(password, userPassword)) {
-                return ResultUtil.success();
-            }
+    public ResponseResult<Object> validOldPass(String requestedUserId, String password) {
+        String currentUserId = userLoginHolder.getUserId();
+        if (CharSequenceUtil.isBlank(currentUserId)) {
+            return ResultUtil.error(ExceptionType.LOGIN_EXCEPTION);
         }
-        return ResultUtil.warning(loginError());
+        // 请求中的 ID 只用于兼容旧客户端，不能作为查找密码或限流的依据。
+        boolean verified = oldPasswordAttemptLimiter.tryVerify(currentUserId,
+                () -> (requestedUserId == null || currentUserId.equals(requestedUserId))
+                        && matchesOldPassword(currentUserId, password));
+        return verified ? ResultUtil.success() : ResultUtil.warning(loginError());
+    }
+
+    private boolean matchesOldPassword(String currentUserId, String password) {
+        if (CharSequenceUtil.isBlank(password)) {
+            return false;
+        }
+        ConsumerDO user = userService.userInfoById(currentUserId);
+        return user != null && CharSequenceUtil.isNotBlank(user.getPassword())
+                && PasswordHash.validatePassword(password, user.getPassword());
     }
 
     @Override
