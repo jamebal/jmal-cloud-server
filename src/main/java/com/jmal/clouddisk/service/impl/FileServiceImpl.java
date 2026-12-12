@@ -218,7 +218,6 @@ public class FileServiceImpl implements IFileService {
             throws CommonException {
         SearchDTO.SearchDTOBuilder builder = SearchDTO.builder();
         builder.keyword(keyword) // 直接在builder上调用方法，而不是在searchDTO上调用set
-                .userId(userLoginHolder.getUserId())
                 .currentDirectory(upload.getCurrentDirectory())
                 .isFolder(upload.getIsFolder())
                 .type(upload.getQueryFileType())
@@ -235,8 +234,7 @@ public class FileServiceImpl implements IFileService {
                 .exactSearch(upload.getExactSearch())
                 .includeTagName(Convert.toBool(upload.getIncludeTagName(), true))
                 .includeFileName(Convert.toBool(upload.getIncludeFileName(), true))
-                .includeFileContent(Convert.toBool(upload.getIncludeFileContent(), true))
-                .build();
+                .includeFileContent(Convert.toBool(upload.getIncludeFileContent(), true));
         SearchDTO searchDTO = builder.build();
         searchDTO.setPage(upload.getPageIndex());
         searchDTO.setPageSize(upload.getPageSize());

@@ -65,9 +65,9 @@ public class SearchHistoryJpaImpl implements ISearchHistoryDAO, IWriteCommon<Sea
     }
 
     @Override
-    public void removeById(String id) {
+    public void removeByIdAndUserId(String id, String userId) {
         try {
-            writeService.submit(new SearchHistoryOperation.RemoveById(id)).get(10, TimeUnit.SECONDS);
+            writeService.submit(new SearchHistoryOperation.RemoveById(id, userId)).get(10, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new CommonException(e.getMessage());
         }

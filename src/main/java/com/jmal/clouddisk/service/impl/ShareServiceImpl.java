@@ -392,15 +392,23 @@ public class ShareServiceImpl implements IShareService {
 
     @Override
     public ResponseResult<Object> generateShareToken(String fileId) {
+        String userId = userLoginHolder.getUserId();
+        if (CharSequenceUtil.isBlank(userId)) {
+            return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
+        }
         FileDocument fileDocument = commonFileService.getById(fileId);
         if (fileDocument == null || fileDocument.getShareId() == null) {
             return ResultUtil.warning("文件不存在");
+        }
+        // A mount is not proof that the caller has supplied the extraction code.
+        if (!userId.equals(fileDocument.getUserId())) {
+            return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
         }
         ShareDO shareDO = getShare(fileDocument.getShareId());
         if (shareDO == null || !BooleanUtil.isTrue(shareDO.getIsPrivacy())) {
             return ResultUtil.warning("分享不存在或不是私密分享");
         }
-        if (!fileDocument.getUserId().equals(userLoginHolder.getUserId()) && !existsMountFile(shareDO.getFileId(), userLoginHolder.getUserId())) {
+        if (!userId.equals(shareDO.getUserId())) {
             return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
         }
 

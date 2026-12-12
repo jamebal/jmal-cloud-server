@@ -520,6 +520,7 @@ public class FileDAOImpl implements IFileDAO {
     public List<FileBaseDTO> findAllFileBaseDTOByIdIn(List<String> fileIdList) {
         Query query = new Query();
         query.addCriteria(Criteria.where("_id").in(fileIdList));
+        query.fields().include(Constants.FILENAME_FIELD).include(Constants.PATH_FIELD).include(USER_ID).include(Constants.IS_FOLDER);
         return mongoTemplate.find(query, FileBaseDTO.class, CommonFileService.COLLECTION_NAME);
     }
 
@@ -938,10 +939,11 @@ public class FileDAOImpl implements IFileDAO {
     public List<String> findMountFileIdByUserId(String userId) {
         Query query = new Query();
         query.addCriteria(Criteria.where(USER_ID).is(userId));
+        query.addCriteria(Criteria.where(Constants.IS_FOLDER).is(true));
         query.addCriteria(Criteria.where(Constants.MOUNT_FILE_ID_FIELD).exists(true));
         query.fields().include(Constants.MOUNT_FILE_ID_FIELD);
         List<FileDocument> list = mongoTemplate.find(query, FileDocument.class);
-        return list.stream().map(FileDocument::getMountFileId).distinct().toList();
+        return list.stream().map(FileDocument::getMountFileId).filter(CharSequenceUtil::isNotBlank).distinct().toList();
     }
 
     @NotNull
