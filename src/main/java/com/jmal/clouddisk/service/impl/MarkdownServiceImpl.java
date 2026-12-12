@@ -8,10 +8,6 @@ import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
-import cn.hutool.core.util.URLUtil;
-import cn.hutool.http.HttpException;
-import cn.hutool.http.HttpRequest;
-import cn.hutool.http.HttpResponse;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.dao.IFileDAO;
@@ -37,6 +33,7 @@ import com.jmal.clouddisk.model.Urlset;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
+import com.jmal.clouddisk.model.rbac.UserLoginContext;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IMarkdownService;
 import com.jmal.clouddisk.service.IUserService;
@@ -46,8 +43,8 @@ import com.jmal.clouddisk.util.JacksonUtil;
 import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
-import com.jmal.clouddisk.util.SsrfProtectionUtil;
 import com.jmal.clouddisk.util.TimeUntils;
+import com.jmal.clouddisk.util.UploadPaths;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import lombok.RequiredArgsConstructor;
@@ -64,13 +61,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * @author jmal
@@ -107,6 +107,8 @@ public class MarkdownServiceImpl implements IMarkdownService {
     private final IArticleDAO articleDAO;
 
     private final IFileDAO fileDAO;
+
+    private final MarkdownLinkImageDownloader linkImageDownloader;
 
 
     @Override
@@ -523,32 +525,59 @@ public class MarkdownServiceImpl implements IMarkdownService {
 
     @Override
     public ResponseResult<Object> uploadMarkdownLinkImage(UploadImageDTO upload) {
+        UserLoginContext user = userLoginHolder.getCurrentUser();
+        String username = user.getUsername();
+        String userId = user.getUserId();
+        if (CharSequenceUtil.isBlank(username) || CharSequenceUtil.isBlank(userId)) {
+            throw new CommonException(ExceptionType.LOGIN_EXCEPTION);
+        }
         if (CharSequenceUtil.isBlank(upload.getUrl())) {
             return ResultUtil.warning("url不能为空");
         }
-        String imageUrl = SsrfProtectionUtil.checkUrlSafe(upload.getUrl());
-        String username = upload.getUsername();
-        String userId = upload.getUserId();
-        Path docImagePaths = getDocImagePaths(upload);
-        // docImagePaths 不存在则新建
-        commonUserFileService.upsertFolder(docImagePaths, username, userId);
-        File newFile = null;
-        try (HttpResponse response = HttpRequest.get(imageUrl).setFollowRedirects(false).executeAsync();
-             InputStream inputStream = response.bodyStream()) {
-            if (!response.isOk()) {
-                throw new HttpException("Server response error with status code: [{}]", response.getStatus());
-            }
-            String fileName = FileNameUtils.validateAndSanitizeFilename(getFileName(imageUrl, response));
-            newFile = commonUserFileService.createFileWithConversion(fileName, username, docImagePaths, inputStream);
-            String fileId = commonUserFileService.createFile(username, newFile, userId, true);
-            String filepath = getFileShareUrl(fileId, newFile);
-            return ResultUtil.success(new UploadImageResult(filepath, imageUrl, fileId, newFile.getName(), filepath));
+        try {
+            MarkdownLinkImageDownloader.Download download = linkImageDownloader.download(upload.getUrl());
+            byte[] raster = MarkdownLinkImageRaster.reencode(download.bytes());
+            return storeLinkImage(download.originalUrl(), raster, username, userId);
         } catch (IOException e) {
-            if (newFile != null && newFile.exists()) {
-                FileUtil.del(newFile);
+            log.debug("Failed to import a Markdown link image", e);
+            throw new CommonException(ExceptionType.WARNING.getCode(), "上传失败: 无法导入链接图片");
+        }
+    }
+
+    private ResponseResult<Object> storeLinkImage(String originalUrl, byte[] raster, String username, String userId)
+            throws IOException {
+        // Link imports use a server-owned destination, never a file ID, filename or path from the request.
+        Path directory = UploadPaths.directory(fileProperties.getDocumentImgDir()).resolve(TimeUntils.getFileTimeStrOfMonth());
+        Path userDirectory = UploadPaths.userPath(username, directory);
+        Path configuredRoot = Path.of(fileProperties.getRootDir());
+        Path canonicalRoot = configuredRoot.toRealPath();
+        UploadPaths.local(canonicalRoot, userDirectory, true);
+        commonUserFileService.upsertFolder(directory, username, userId);
+
+        // The bytes are freshly encoded WebP. Bypass the generic upload/conversion path completely.
+        Path relative = userDirectory.resolve(UUID.randomUUID() + ".webp");
+        Path output = UploadPaths.local(canonicalRoot, relative, false);
+        boolean created = false;
+        boolean registered = false;
+        try {
+            try (var stream = Files.newOutputStream(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS)) {
+                created = true;
+                stream.write(raster);
             }
-            log.error("Failed to upload image: {}", upload.getUrl(), e);
-            throw new CommonException(ExceptionType.WARNING, "上传失败: " + e.getMessage());
+            File file = configuredRoot.resolve(relative).toFile();
+            String fileId = commonUserFileService.createFile(username, file, userId, true);
+            // createFile may return its generated ID even if persistence failed.
+            if (CharSequenceUtil.isBlank(fileId) || !fileDAO.existsById(fileId)) {
+                throw new IOException("Could not register imported image");
+            }
+            registered = true;
+            String filepath = getFileShareUrl(fileId, file);
+            return ResultUtil.success(new UploadImageResult(filepath, originalUrl, fileId, file.getName(), filepath));
+        } finally {
+            if (created && !registered) {
+                Files.deleteIfExists(output);
+            }
         }
     }
 
@@ -591,31 +620,6 @@ public class MarkdownServiceImpl implements IMarkdownService {
     @NotNull
     private static String getFileShareUrl(String fileId, File newFile) {
         return org.apache.catalina.util.URLEncoder.DEFAULT.encode(ShareFileInterceptor.SHARE_FILE_PREFIX + fileId + "/" + newFile.getName(), StandardCharsets.UTF_8);
-    }
-
-    /**
-     * 获取url中的文件名
-     *
-     * @param imageUrl 图片链接
-     * @param response HttpResponse
-     * @return 文件名
-     */
-    private static String getFileName(String imageUrl, HttpResponse response) {
-        // 从头信息中获取文件名
-        String fileName = response.getFileNameFromDisposition(null);
-        if (StrUtil.isBlank(fileName)) {
-            final String path = URLUtil.getPath(imageUrl);
-            // 从路径中获取文件名
-            fileName = StrUtil.subSuf(path, path.lastIndexOf('/') + 1);
-            if (StrUtil.isBlank(fileName)) {
-                // 编码后的路径做为文件名
-                fileName = URLUtil.encodeQuery(path, StandardCharsets.UTF_8);
-            } else {
-                // issue#I4K0FS@Gitee
-                fileName = URLUtil.decode(fileName, StandardCharsets.UTF_8);
-            }
-        }
-        return fileName;
     }
 
     @NotNull

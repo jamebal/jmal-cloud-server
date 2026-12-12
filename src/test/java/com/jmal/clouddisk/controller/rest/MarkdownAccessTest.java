@@ -52,7 +52,7 @@ class MarkdownAccessTest {
         FileProperties properties = new FileProperties();
         properties.setRootDir(root.toString());
         markdown = new MarkdownServiceImpl(users, properties, null, null, null, common, null,
-                events, null, logs, login, null, null);
+                events, null, logs, login, null, null, null);
         controller = new MarkDownController(markdown, oss, common, users, access, login, new MockHttpServletRequest());
         victim = root.resolve("alice/payroll.txt");
         Files.createDirectories(victim.getParent());

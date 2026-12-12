@@ -1,8 +1,10 @@
 package com.jmal.clouddisk.controller.rest;
 
 import cn.hutool.core.text.CharSequenceUtil;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.jmal.clouddisk.annotation.LogOperatingFun;
 import com.jmal.clouddisk.annotation.Permission;
+import com.jmal.clouddisk.config.Reflective;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
@@ -144,22 +146,13 @@ public class MarkDownController {
     @PostMapping("/upload-markdown-link-image")
     @Permission("cloud:file:upload")
     @LogOperatingFun
-    public ResponseResult<Object> uploadMarkdownLinkImage(HttpServletRequest request,
-            @RequestBody UploadImageDTO uploadImageDTO) {
-        String userId = uploadImageDTO.getUserId();
-        String username = uploadImageDTO.getUsername();
-        if (CharSequenceUtil.isBlank(userId)) {
-            userId = request.getHeader("userId");
-            uploadImageDTO.setUserId(userId);
-        }
-        if (CharSequenceUtil.isBlank(username)) {
-            username = request.getHeader("username");
-            uploadImageDTO.setUsername(username);
-        }
-        if (CharSequenceUtil.isBlank(userId) || CharSequenceUtil.isBlank(username)) {
-            return ResultUtil.warning("请求头里或参数里必须含有userId和username");
-        }
-        return markdownService.uploadMarkdownLinkImage(uploadImageDTO);
+    public ResponseResult<Object> uploadMarkdownLinkImage(@RequestBody MarkdownLinkImageRequest body) {
+        UploadImageDTO upload = new UploadImageDTO();
+        upload.setUrl(body.url());
+        return markdownService.uploadMarkdownLinkImage(upload);
     }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record MarkdownLinkImageRequest(String url) implements Reflective {}
 
 }
