@@ -1,9 +1,8 @@
 package com.jmal.clouddisk.service.impl;
 
-import cn.hutool.core.convert.Convert;
-import cn.hutool.core.io.FileUtil;
-import cn.hutool.core.io.file.PathUtil;
+import cn.hutool.crypto.digest.DigestUtil;
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IFileDAO;
 import com.jmal.clouddisk.exception.CommonException;
@@ -12,319 +11,320 @@ import com.jmal.clouddisk.model.UploadApiParamDTO;
 import com.jmal.clouddisk.model.UploadResponse;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.util.CaffeineUtil;
+import com.jmal.clouddisk.util.FileNameUtils;
+import com.jmal.clouddisk.util.UploadPaths;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.*;
-import java.nio.channels.FileChannel;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
 
-/**
- * @author jmal
- * @Description 分片上传
- * @date 2023/4/7 17:20
- */
 @Service
-@Slf4j
 @RequiredArgsConstructor
 public class MultipartUpload {
 
+    static final String PARTS_DIRECTORY = ".multipart-v2";
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9_.-]+");
+    private static final String PART_COUNT_FILE = ".total";
+    private static final Object[] LOCKS = new Object[64];
+    private final Cache<Path, Integer> partCounts = Caffeine.newBuilder()
+            .maximumSize(2048).expireAfterAccess(Duration.ofHours(1)).build();
+
+    static {
+        for (int i = 0; i < LOCKS.length; i++) {
+            LOCKS[i] = new Object();
+        }
+    }
+
     private final FileProperties fileProperties;
-
     private final CommonFileService commonFileService;
-
     private final CommonUserFileService commonUserFileService;
-
     private final WebOssService webOssService;
-
     private final LogService logService;
-
     private final IFileDAO fileDAO;
 
-    /***
-     * 断点恢复上传缓存(已上传的缓存)
-     */
-    private static final Cache<String, CopyOnWriteArrayList<Integer>> resumeCache = CaffeineUtil.getResumeCache();
-    /***
-     * 上传大文件是需要分片上传，再合并
-     * 已写入(合并)的分片缓存
-     */
-    private static final Cache<String, CopyOnWriteArrayList<Integer>> writtenCache = CaffeineUtil.getWrittenCache();
-    /***
-     * 未写入(合并)的分片缓存
-     */
-    private static final Cache<String, CopyOnWriteArrayList<Integer>> unWrittenCache = CaffeineUtil.getUnWrittenCacheCache();
-    /***
-     * 合并文件的写入锁缓存
-     */
-    private static final Cache<String, Lock> chunkWriteLockCache = CaffeineUtil.getChunkWriteLockCache();
-
-    /**
-     * 上传分片文件
-     *
-     * @param upload         UploadApiParamDTO
-     * @param uploadResponse UploadResponse
-     * @param md5            md5
-     * @param file           MultipartFile
-     */
-    public void uploadChunkFile(UploadApiParamDTO upload, UploadResponse uploadResponse, String md5, MultipartFile file) throws IOException {
-        // 多个分片
-        // 落地保存文件
-        // 这时保存的每个块, 块先存好, 后续会调合并接口, 将所有块合成一个大文件
-        // 保存在用户的tmp目录下
-        File chunkFile = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), md5, Convert.toStr(upload.getChunkNumber())).toFile();
-        try (InputStream inputStream = file.getInputStream()) {
-            FileUtil.writeFromStream(inputStream, chunkFile);
+    static String identifier(UploadApiParamDTO upload) {
+        String identifier = UploadPaths.segment(upload.getIdentifier());
+        if (!IDENTIFIER.matcher(identifier).matches()) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "非法分片标识");
         }
-        setResumeCache(upload);
-        uploadResponse.setUpload(true);
-        // 追加分片
-        appendChunkFile(upload);
-        // 检测是否已经上传完了所有分片,上传完了则需要合并
-        if (checkIsNeedMerge(upload)) {
-            uploadResponse.setMerge(true);
-        }
+        return identifier;
     }
 
-    /**
-     * 合并文件
-     *
-     * @param upload UploadApiParamDTO
-     */
-    public UploadResponse mergeFile(UploadApiParamDTO upload) throws IOException {
-        UploadResponse uploadResponse = new UploadResponse();
-        Path prePth = Paths.get(upload.getUsername(), upload.getCurrentDirectory(), upload.getFilename());
-        String ossPath = CaffeineUtil.getOssPath(prePth);
-        if (ossPath != null) {
-            return webOssService.mergeFile(ossPath, prePth, upload);
+    public void uploadChunkFile(UploadApiParamDTO upload, UploadResponse response, MultipartFile file) throws IOException {
+        String identifier = identifier(upload);
+        int total = totalChunks(upload);
+        Integer number = upload.getChunkNumber();
+        if (number == null || number < 1 || number > total || file == null) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
         }
-
-        String md5 = upload.getIdentifier();
-        Path file = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), upload.getFilename());
-        Path outputFile = Paths.get(fileProperties.getRootDir(), upload.getUsername(), commonUserFileService.getUserDirectoryFilePath(upload));
-        // 清除缓存
-        resumeCache.invalidate(md5);
-        writtenCache.invalidate(md5);
-        unWrittenCache.invalidate(md5);
-        chunkWriteLockCache.invalidate(md5);
-        Path chunkDir = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), md5);
-        PathUtil.del(chunkDir);
-        if (!Files.exists(outputFile)) {
-            Files.createFile(outputFile);
-        }
-        PathUtil.move(file, outputFile, true);
-
-        // 设置文件最后修改时间
-        CommonUserFileService.setLastModifiedTime(outputFile, upload.getLastModified());
-        uploadResponse.setUpload(true);
-        CaffeineUtil.setUploadFileCache(outputFile.toFile().getAbsolutePath());
-        commonUserFileService.createFile(upload.getUsername(), outputFile.toFile(), null, null);
-
-        // 文件操作日志
-        logService.syncAddLogFileOperation(upload.getUsername(), commonUserFileService.getUserDirectoryFilePath(upload), "上传文件");
-
-        return uploadResponse;
-    }
-
-    /***
-     * 合并文件追加分片
-     * @param upload UploadApiParamDTO
-     */
-    private void appendChunkFile(UploadApiParamDTO upload) {
-        int chunkNumber = upload.getChunkNumber();
-        String md5 = upload.getIdentifier();
-        // 未写入的分片
-        CopyOnWriteArrayList<Integer> unWrittenChunks = unWrittenCache.get(md5, _ -> new CopyOnWriteArrayList<>());
-        if (unWrittenChunks != null && !unWrittenChunks.contains(chunkNumber)) {
-            unWrittenChunks.add(chunkNumber);
-            unWrittenCache.put(md5, unWrittenChunks);
-        }
-        // 已写入的分片
-        CopyOnWriteArrayList<Integer> writtenChunks = writtenCache.get(md5, _ -> new CopyOnWriteArrayList<>());
-        Path filePath = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), upload.getFilename());
-        if (unWrittenChunks == null || writtenChunks == null) {
-            return;
-        }
-        Lock lock = chunkWriteLockCache.get(md5, _ -> new ReentrantLock());
-        if (lock != null) {
-            lock.lock();
-        }
-        try {
-            if (Files.exists(filePath) && !writtenChunks.isEmpty()) {
-                // 继续追加
-                unWrittenChunks.forEach(_ -> appendFile(upload, unWrittenChunks, writtenChunks));
-            } else {
-                // 首次写入
-                if (Files.exists(filePath)) {
-                    Files.delete(filePath);
+        Path target = target(upload);
+        Path root = storageRoot();
+        localTarget(root, target, upload.getUsername());
+        Path session = sessionPath(root, target, identifier);
+        synchronized (lock(root.resolve(session))) {
+            Path directory = UploadPaths.local(root, session, true);
+            Integer expected = expectedParts(directory, total);
+            Path chunk = UploadPaths.local(directory, Path.of(number.toString()), false);
+            boolean exists = UploadPaths.attributes(chunk) != null;
+            Integer count = partCounts.getIfPresent(directory);
+            if (count == null || expected == null) {
+                count = readParts(directory, total).size();
+            }
+            Files.createDirectories(directory);
+            Path staging = Files.createTempFile(directory, ".chunk-", ".tmp");
+            try {
+                try (InputStream input = file.getInputStream();
+                     OutputStream out = Files.newOutputStream(staging, LinkOption.NOFOLLOW_LINKS)) {
+                    input.transferTo(out);
                 }
-                appendFile(upload, unWrittenChunks, writtenChunks);
+                if (expected == null) {
+                    Files.writeString(directory.resolve(PART_COUNT_FILE), Integer.toString(total),
+                            StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS);
+                }
+                Files.move(staging, chunk, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(staging);
             }
-        } catch (Exception e) {
-            throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
-        } finally {
-            if (lock != null) {
-                lock.unlock();
+            int saved = count + (exists ? 0 : 1);
+            partCounts.put(directory, saved);
+            response.setUpload(true);
+            response.setMerge(saved == total);
+        }
+    }
+
+    public UploadResponse mergeFile(UploadApiParamDTO upload) throws IOException {
+        String identifier = identifier(upload);
+        Path target = target(upload);
+        String ossPath = UploadPaths.ossPath(target);
+        if (ossPath != null) {
+            return webOssService.mergeFile(ossPath, target, upload);
+        }
+        Path root = storageRoot();
+        Path session = sessionPath(root, target, identifier);
+        synchronized (lock(root.resolve(session))) {
+            Path directory = UploadPaths.local(root, session, true);
+            Path output = localTarget(root, target, upload.getUsername());
+            Integer total = expectedParts(directory, upload.getTotalChunks());
+            if (total == null) {
+                throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
             }
+            List<Integer> parts = readParts(directory, total);
+            if (parts.size() != total) {
+                throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
+            }
+            return mergeLocal(upload, target, output, directory, parts);
         }
     }
 
     public UploadResponse checkChunk(UploadApiParamDTO upload) throws IOException {
-
-        boolean checkExist = upload.getFilenames() != null && !upload.getFilenames().isEmpty();
-        if (checkExist) {
-            for (String filename : upload.getFilenames()) {
-                Path prePth = Paths.get(upload.getUsername(), upload.getCurrentDirectory(), filename);
-                String ossPath = CaffeineUtil.getOssPath(prePth);
+        UploadResponse response = new UploadResponse();
+        List<String> names = upload.getFilenames();
+        if (names != null && !names.isEmpty()) {
+            Path directory = UploadPaths.directory(upload.getCurrentDirectory());
+            List<String> validatedNames = names.stream()
+                    .map(name -> UploadPaths.relative(FileNameUtils.safeDecode(name)).toString()).toList();
+            for (String name : validatedNames) {
+                Path target = UploadPaths.userPath(upload.getUsername(), directory.resolve(name));
+                String ossPath = UploadPaths.ossPath(target);
                 if (ossPath != null) {
-                    return webOssService.checkExist(ossPath, prePth);
+                    return webOssService.checkExist(ossPath, target);
                 }
             }
+            String path = commonFileService.getUserDirectory(upload.getCurrentDirectory());
+            if (fileDAO.existsByUserIdAndPathAndNameIn(path, upload.getUserId(), validatedNames)) {
+                response.setPass(true);
+                response.setExist(true);
+                return response;
+            }
         } else {
-            Path prePth = Paths.get(upload.getUsername(), upload.getCurrentDirectory(), upload.getFilename());
-            String ossPath = CaffeineUtil.getOssPath(prePth);
+            String identifier = identifier(upload);
+            int total = totalChunks(upload);
+            Path target = target(upload);
+            String ossPath = UploadPaths.ossPath(target);
             if (ossPath != null) {
-                return webOssService.checkChunk(ossPath, prePth, upload);
+                return webOssService.checkChunk(ossPath, target, upload);
             }
-        }
-        UploadResponse uploadResponse = new UploadResponse();
-
-        String path = commonFileService.getUserDirectory(upload.getCurrentDirectory());
-        if (checkExist) {
-            // 将upload.getFiles()中的filename提取出来
-            if (fileDAO.existsByUserIdAndPathAndNameIn(path, upload.getUserId(), upload.getFilenames())) {
-                // 文件已存在
-                uploadResponse.setPass(true);
-                uploadResponse.setExist(true);
-                return uploadResponse;
-            }
-        } else {
-            String md5 = upload.getIdentifier();
-            String relativePath = upload.getRelativePath();
-            path += relativePath.substring(0, relativePath.length() - upload.getFilename().length());
-
-            if (fileDAO.existsByUserIdAndPathAndMd5(upload.getUserId(), path, md5)) {
-                // 文件已存在
-                uploadResponse.setPass(true);
-            } else {
-                int totalChunks = upload.getTotalChunks();
-                List<Integer> chunks = resumeCache.get(md5, _ -> createResumeCache(upload));
-                // 返回已存在的分片
-                uploadResponse.setResume(chunks);
-                assert chunks != null;
-                if (totalChunks == chunks.size()) {
-                    // 文件不存在,并且已经上传了所有的分片,则合并保存文件
-                    mergeFile(upload);
+            Path root = storageRoot();
+            Path session = sessionPath(root, target, identifier);
+            synchronized (lock(root.resolve(session))) {
+                Path directory = UploadPaths.local(root, session, true);
+                Path output = localTarget(root, target, upload.getUsername());
+                String parent = commonFileService.getUserDirectory(userRelativePath(target.getParent()));
+                if (fileDAO.existsByUserIdAndPathAndMd5(upload.getUserId(), parent, identifier)) {
+                    response.setPass(true);
+                } else {
+                    Integer expected = expectedParts(directory, total);
+                    List<Integer> parts = expected == null ? List.of() : readParts(directory, total);
+                    partCounts.put(directory, parts.size());
+                    response.setResume(parts);
+                    if (parts.size() == total) {
+                        mergeLocal(upload, target, output, directory, parts);
+                    }
                 }
             }
         }
-        uploadResponse.setUpload(true);
-        return uploadResponse;
+        response.setUpload(true);
+        return response;
     }
 
-    /***
-     * 追加分片操作
-     * @param upload UploadApiParamDTO
-     * @param unWrittenChunks  未写入的分片集合
-     * @param writtenChunks    已写入的分片集合
-     */
-    private void appendFile(UploadApiParamDTO upload, CopyOnWriteArrayList<Integer> unWrittenChunks, CopyOnWriteArrayList<Integer> writtenChunks) {
-        // 需要继续追加分片索引
-        int chunk = 1;
-        if (!writtenChunks.isEmpty()) {
-            chunk = writtenChunks.getLast() + 1;
-        }
-        if (!unWrittenChunks.contains(chunk)) {
-            return;
-        }
-        String md5 = upload.getIdentifier();
-        // 分片文件
-        File chunkFile = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), md5, String.valueOf(chunk)).toFile();
-        // 目标文件
-        File outputFile = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), upload.getFilename()).toFile();
-        try (FileOutputStream fileOutputStream = new FileOutputStream(outputFile, true);
-             FileChannel outChannel = fileOutputStream.getChannel();
-             // 为源文件（分片）也创建一个输入流和通道
-             FileInputStream fileInputStream = new FileInputStream(chunkFile);
-             FileChannel inChannel = fileInputStream.getChannel()) {
-            // 使用 transferTo 方法直接从输入通道传输数据到输出通道
-            // transferTo(起始位置, 传输长度, 目标通道)
-            long transferredBytes = inChannel.transferTo(0, inChannel.size(), outChannel);
-
-            if (transferredBytes != chunkFile.length()) {
-                log.error("transferredBytes: {}, chunkFileLength: {}", transferredBytes, chunkFile.length());
+    private UploadResponse mergeLocal(UploadApiParamDTO upload, Path target, Path output, Path directory,
+                                      List<Integer> parts) throws IOException {
+        Path staged = Files.createTempFile(directory, ".assembled-", ".tmp");
+        try {
+            long size = 0;
+            try (OutputStream out = Files.newOutputStream(staged, LinkOption.NOFOLLOW_LINKS)) {
+                for (int part : parts) {
+                    Path chunk = UploadPaths.under(directory, Path.of(Integer.toString(part)));
+                    try (InputStream input = Files.newInputStream(chunk, LinkOption.NOFOLLOW_LINKS)) {
+                        size += input.transferTo(out);
+                    }
+                }
             }
-            writtenChunks.add(chunk);
-            writtenCache.put(md5, writtenChunks);
-            unWrittenChunks.remove((Integer) chunk);
-            unWrittenCache.put(md5, unWrittenChunks);
-        } catch (IOException e) {
+            if (upload.getTotalSize() != null && size != upload.getTotalSize()) {
+                throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
+            }
+            CommonUserFileService.setLastModifiedTime(staged, upload.getLastModified());
+            publish(staged, output);
+        } finally {
+            Files.deleteIfExists(staged);
+        }
+
+        var registered = Path.of(fileProperties.getRootDir()).resolve(target).toFile();
+        CaffeineUtil.setUploadFileCache(registered.getAbsolutePath());
+        commonUserFileService.createFile(upload.getUsername(), registered, null, null);
+        logService.syncAddLogFileOperation(upload.getUsername(), userRelativePath(target), "上传文件");
+
+        // Delete only known chunks after publication and registration have succeeded.
+        partCounts.invalidate(directory);
+        for (int part : parts) {
+            Files.delete(UploadPaths.under(directory, Path.of(Integer.toString(part))));
+        }
+        Files.delete(UploadPaths.under(directory, Path.of(PART_COUNT_FILE)));
+        try {
+            Files.delete(directory);
+        } catch (DirectoryNotEmptyException ignored) {
+            // Never recursively delete unrecognized entries, even in the dedicated namespace.
+        }
+        UploadResponse response = new UploadResponse();
+        response.setUpload(true);
+        return response;
+    }
+
+    private static void publish(Path staged, Path output) throws IOException {
+        try {
+            Files.move(staged, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            // The user's destination may be on another volume. Stage on that volume before replacing it.
+            Path sibling = Files.createTempFile(output.getParent(), ".multipart-", ".tmp");
+            try {
+                Files.copy(staged, sibling, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                Files.move(sibling, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(sibling);
+            }
+        }
+    }
+
+    private static List<Integer> readParts(Path directory, int total) throws IOException {
+        List<Integer> parts = new ArrayList<>();
+        if (UploadPaths.attributes(directory) == null) {
+            return parts;
+        }
+        try (var entries = Files.newDirectoryStream(directory)) {
+            for (Path path : entries) {
+                BasicFileAttributes attributes = UploadPaths.attributes(path);
+                if (attributes == null) {
+                    continue;
+                }
+                String name = path.getFileName().toString();
+                if (attributes.isSymbolicLink() || (name.matches("[0-9]+") && !attributes.isRegularFile())) {
+                    throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+                }
+                try {
+                    int part = Integer.parseInt(name);
+                    if (part >= 1 && part <= total && Integer.toString(part).equals(name)) {
+                        parts.add(part);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Staging or otherwise unrecognized entries do not count as uploaded parts.
+                }
+            }
+        }
+        parts.sort(Integer::compareTo);
+        return parts;
+    }
+
+    private static Integer expectedParts(Path directory, Integer requested) throws IOException {
+        Path metadata = UploadPaths.local(directory, Path.of(PART_COUNT_FILE), false);
+        if (UploadPaths.attributes(metadata) == null) {
+            return null;
+        }
+        try (InputStream input = Files.newInputStream(metadata, LinkOption.NOFOLLOW_LINKS)) {
+            int total = Integer.parseInt(new String(input.readNBytes(11), StandardCharsets.US_ASCII));
+            if (total < 1 || (requested != null && requested != total)) {
+                throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+            }
+            return total;
+        } catch (NumberFormatException e) {
             throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
         }
     }
 
-    /***
-     * 缓存已上传的分片
-     * @param upload UploadApiParamDTO
-     */
-    private void setResumeCache(UploadApiParamDTO upload) {
-        int chunkNumber = upload.getChunkNumber();
-        String md5 = upload.getIdentifier();
-        CopyOnWriteArrayList<Integer> chunks = resumeCache.get(md5, _ -> createResumeCache(upload));
-        assert chunks != null;
-        if (!chunks.contains(chunkNumber)) {
-            chunks.add(chunkNumber);
-            resumeCache.put(md5, chunks);
+    private static int totalChunks(UploadApiParamDTO upload) {
+        Integer total = upload.getTotalChunks();
+        if (total == null || total < 1) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
         }
+        return total;
     }
 
-    /***
-     * 获取已经保存的分片索引
-     */
-    private CopyOnWriteArrayList<Integer> getSavedChunk(UploadApiParamDTO upload) {
-        String md5 = upload.getIdentifier();
-        return resumeCache.get(md5, _ -> createResumeCache(upload));
+    private Path storageRoot() throws IOException {
+        return Path.of(fileProperties.getRootDir()).toRealPath();
     }
 
-    /***
-     * 检测是否需要合并
-     */
-    private boolean checkIsNeedMerge(UploadApiParamDTO upload) {
-        int totalChunks = upload.getTotalChunks();
-        CopyOnWriteArrayList<Integer> chunkList = getSavedChunk(upload);
-        return totalChunks == chunkList.size();
+    private static Path target(UploadApiParamDTO upload) {
+        return UploadPaths.userPath(upload.getUsername(), UploadPaths.file(upload));
     }
 
-    /***
-     * 读取分片文件是否存在
-     * @return 已经保存的分片索引列表
-     */
-    private CopyOnWriteArrayList<Integer> createResumeCache(UploadApiParamDTO upload) {
-        CopyOnWriteArrayList<Integer> resumeList = new CopyOnWriteArrayList<>();
-        String md5 = upload.getIdentifier();
-        // 读取tmp分片目录所有文件
-        File f = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), upload.getUsername(), md5).toFile();
-        if (f.exists()) {
-            // 排除目录，只要文件
-            File[] fileArray = f.listFiles(pathName -> !pathName.isDirectory());
-            if (fileArray != null) {
-                for (File file : fileArray) {
-                    // 分片文件
-                    int resume = Integer.parseInt(file.getName());
-                    resumeList.add(resume);
-                }
-            }
+    private Path localTarget(Path root, Path target, String username) throws IOException {
+        Path path = UploadPaths.local(root, target, false);
+        if (CommonFileService.isLock(path.toFile(), root.toString(), username)) {
+            throw new CommonException(ExceptionType.LOCKED_RESOURCES);
         }
-        return resumeList;
+        return path;
     }
 
+    private Path sessionPath(Path root, Path target, String identifier) {
+        Path chunkRoot = UploadPaths.under(root, Path.of(fileProperties.getChunkFileDir()));
+        Path userChunkRoot = UploadPaths.under(chunkRoot, target.getName(0));
+        Path multipartRoot = UploadPaths.under(userChunkRoot, Path.of(PARTS_DIRECTORY));
+        // Disk state and locks are scoped by owner and exact normalized destination as well as identifier.
+        Path session = UploadPaths.under(multipartRoot, Path.of(DigestUtil.sha256Hex(target + "\0" + identifier)));
+        return root.relativize(session);
+    }
 
+    private static Object lock(Path session) {
+        return LOCKS[Math.floorMod(session.hashCode(), LOCKS.length)];
+    }
+
+    private String userRelativePath(Path path) {
+        String separator = fileProperties.getSeparator();
+        return path.getNameCount() == 1 ? separator : separator + path.subpath(1, path.getNameCount());
+    }
 }

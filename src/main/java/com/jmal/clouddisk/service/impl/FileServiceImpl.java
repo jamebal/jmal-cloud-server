@@ -62,6 +62,7 @@ import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import com.jmal.clouddisk.util.ShortSignedIdUtil;
 import com.jmal.clouddisk.util.TimeUntils;
+import com.jmal.clouddisk.util.UploadPaths;
 import com.jmal.clouddisk.webdav.MyWebdavServlet;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
@@ -91,18 +92,22 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
 
@@ -1681,73 +1686,132 @@ public class FileServiceImpl implements IFileService {
      */
     @Override
     public ResponseResult<Object> upload(UploadApiParamDTO upload) throws IOException {
-        setMountInfo(upload);
-
-        commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(),
-                OperationPermission.UPLOAD);
-
-        UploadResponse uploadResponse = new UploadResponse();
-
-        Path prePth = Paths.get(upload.getUsername(), upload.getCurrentDirectory(), upload.getRelativePath());
-        String ossPath = CaffeineUtil.getOssPath(prePth);
-        if (ossPath != null) {
-            return ResultUtil.success(webOssService.upload(ossPath, prePth, upload));
-        }
-
-        int currentChunkSize = upload.getCurrentChunkSize();
-        long totalSize = upload.getTotalSize();
-        String md5 = upload.getIdentifier();
+        authorizeUpload(upload);
+        Path target = UploadPaths.userPath(upload.getUsername(), UploadPaths.file(upload));
+        Integer currentChunkSize = upload.getCurrentChunkSize();
+        Long totalSize = upload.getTotalSize();
         MultipartFile file = upload.getFile();
-        // 用户磁盘目录
-        String userDirectoryFilePath = commonUserFileService.getUserDirectoryFilePath(upload);
-
-        File chunkFile = Paths.get(fileProperties.getRootDir(), upload.getUsername(), userDirectoryFilePath).toFile();
-        if (CommonFileService.isLock(chunkFile, fileProperties.getRootDir(), upload.getUsername())) {
-            throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+        if (currentChunkSize == null || totalSize == null || file == null || currentChunkSize < 0
+                || currentChunkSize > totalSize) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+        }
+        boolean isChunk = currentChunkSize.longValue() != totalSize;
+        if (isChunk) {
+            MultipartUpload.identifier(upload);
+        }
+        String ossPath = UploadPaths.ossPath(target);
+        if (ossPath != null) {
+            return ResultUtil.success(webOssService.upload(ossPath, target, upload));
         }
 
-        if (currentChunkSize == totalSize) {
-            // 没有分片,直接存
-            try (InputStream inputStream = file.getInputStream()) {
-                FileUtil.writeFromStream(inputStream, chunkFile);
-            }
-            // 设置文件最后修改时间
-            CommonUserFileService.setLastModifiedTime(chunkFile.toPath(), upload.getLastModified());
-            uploadFile(upload.getUsername(), chunkFile);
-            uploadResponse.setUpload(true);
-            // 文件操作日志
-            logService.syncAddLogFileOperation(upload.getUsername(), userDirectoryFilePath, "上传文件");
+        UploadResponse response = new UploadResponse();
+        if (isChunk) {
+            multipartUpload.uploadChunkFile(upload, response, file);
         } else {
-            // 上传分片
-            multipartUpload.uploadChunkFile(upload, uploadResponse, md5, file);
+            Path root = Path.of(fileProperties.getRootDir());
+            Path canonicalRoot = root.toRealPath();
+            Path output = UploadPaths.local(canonicalRoot, target, false);
+            if (CommonFileService.isLock(output.toFile(), canonicalRoot.toString(), upload.getUsername())) {
+                throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+            }
+            Files.createDirectories(output.getParent());
+            try (InputStream input = file.getInputStream();
+                 OutputStream out = Files.newOutputStream(output, StandardOpenOption.CREATE,
+                         StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)) {
+                input.transferTo(out);
+            }
+            CommonUserFileService.setLastModifiedTime(output, upload.getLastModified());
+            uploadFile(upload.getUsername(), root.resolve(target).toFile());
+            response.setUpload(true);
+            logService.syncAddLogFileOperation(upload.getUsername(),
+                    File.separator + target.subpath(1, target.getNameCount()), "上传文件");
         }
-        return ResultUtil.success(uploadResponse);
+        return ResultUtil.success(response);
     }
 
     @Override
     public ResponseResult<Object> uploadFolder(UploadApiParamDTO upload) throws CommonException {
-        setMountInfo(upload);
-        commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(),
-                OperationPermission.UPLOAD);
-        Path prePth = Paths.get(upload.getUsername(), upload.getCurrentDirectory(), upload.getFolderPath(),
-                upload.getFilename());
-        String ossPath = CaffeineUtil.getOssPath(prePth);
+        authorizeUpload(upload);
+        Path target = UploadPaths.userPath(upload.getUsername(), UploadPaths.folder(upload));
+        String ossPath = UploadPaths.ossPath(target);
         if (ossPath != null) {
-            webOssService.mkdir(ossPath, prePth);
+            webOssService.mkdir(ossPath, target);
             return ResultUtil.success();
         }
-        // 判断当前目录是否存在该文件夹
+        try {
+            UploadPaths.local(Path.of(fileProperties.getRootDir()).toRealPath(), target, true);
+        } catch (IOException e) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "无法访问上传目录");
+        }
+        Path parent = target.getParent();
+        String directory = parent.getNameCount() == 1 ? File.separator
+                : File.separator + parent.subpath(1, parent.getNameCount());
         String fileId = fileDAO.findIdByUserIdAndPathAndName(upload.getUserId(),
-                commonFileService.getUserDirectory(upload.getCurrentDirectory()), upload.getFilename());
+                commonFileService.getUserDirectory(directory), upload.getFilename());
         if (fileId != null) {
             throw new CommonException(ExceptionType.EXISTING_RESOURCES);
         }
 
+        upload.setIsFolder(true);
         commonUserFileService.createFolder(upload);
-        // 文件操作日志
         logService.syncAddLogFileOperation(upload.getUsername(), commonUserFileService.getUserDirectoryFilePath(upload),
                 "上传文件夹");
         return ResultUtil.success();
+    }
+
+    private void authorizeUpload(UploadApiParamDTO upload) {
+        if (!upload.hasAuthorizedShareUpload()) {
+            String userId = userLoginHolder.getUserId();
+            String username = userLoginHolder.getUsername();
+            if (CharSequenceUtil.isBlank(userId) || CharSequenceUtil.isBlank(username)) {
+                throw new CommonException(ExceptionType.PERMISSION_DENIED);
+            }
+            // Only server-validated mounts or share links may grant permission outside the caller's drive.
+            upload.setOperationPermissionList(null);
+            if (CharSequenceUtil.isNotBlank(upload.getFolder()) && !Constants.REGION_DEFAULT.equals(upload.getFolder())) {
+                FileDocument folder = commonFileService.getFileDocumentById(upload.getFolder(), true);
+                if (folder == null || !Boolean.TRUE.equals(folder.getIsFolder())) {
+                    throw new CommonException(ExceptionType.DIR_NOT_FIND);
+                }
+                if (folder.getMountFileId() != null) {
+                    if (!userId.equals(folder.getUserId())) {
+                        throw new CommonException(ExceptionType.PERMISSION_DENIED);
+                    }
+                    folder = commonFileService.getFileDocumentById(folder.getMountFileId(), true);
+                    if (folder == null || !Boolean.TRUE.equals(folder.getIsFolder()) || folder.getMountFileId() != null) {
+                        throw new CommonException(ExceptionType.DIR_NOT_FIND);
+                    }
+                }
+                if (!userId.equals(folder.getUserId())) {
+                    verifyMountedUpload(userId, folder);
+                    upload.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
+                    userId = folder.getUserId();
+                    username = userService.getUserNameById(userId);
+                }
+                upload.useResolvedUploadDirectory(File.separator + UploadPaths.documentFolder(folder));
+            } else if (upload.getUsername() != null && !username.equals(upload.getUsername())) {
+                throw new CommonException(ExceptionType.PERMISSION_DENIED);
+            }
+            upload.setUserId(userId);
+            upload.setUsername(username);
+        }
+        UploadPaths.segment(upload.getUsername());
+        commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(),
+                OperationPermission.UPLOAD);
+    }
+
+    private void verifyMountedUpload(String userId, FileDocument folder) {
+        ShareDO share = folder.getShareId() == null ? null : shareDAO.findById(folder.getShareId());
+        if (share == null || share.getFileId() == null || !Objects.equals(share.getUserId(), folder.getUserId())
+                || (share.getExpireDate() != null && !share.getExpireDate().isAfter(LocalDateTime.now(TimeUntils.ZONE_ID)))
+                || share.getOperationPermissionList() == null || !share.getOperationPermissionList().contains(OperationPermission.UPLOAD)
+                || !fileDAO.existsByUserIdAndMountFileId(userId, share.getFileId())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        FileDocument root = commonFileService.getFileDocumentById(share.getFileId(), true);
+        if (root == null || !UploadPaths.isWithin(root, folder)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
     }
 
     private void setMountInfo(UploadApiParamDTO upload) {
@@ -1799,13 +1863,13 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> checkChunkUploaded(UploadApiParamDTO upload) throws IOException {
-        setMountInfo(upload);
+        authorizeUpload(upload);
         return ResultUtil.success(multipartUpload.checkChunk(upload));
     }
 
     @Override
     public ResponseResult<Object> merge(UploadApiParamDTO upload) throws IOException {
-        setMountInfo(upload);
+        authorizeUpload(upload);
         return ResultUtil.success(multipartUpload.mergeFile(upload));
     }
 
