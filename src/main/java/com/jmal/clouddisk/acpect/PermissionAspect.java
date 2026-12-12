@@ -13,7 +13,10 @@ import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Pointcut;
 import org.aspectj.lang.reflect.MethodSignature;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.lang.reflect.Method;
 import java.util.List;
@@ -67,6 +70,10 @@ public class PermissionAspect {
         List<String> authorities = userLoginHolder.getAuthorities();
         if (authorities != null && authorities.contains(authority)) {
             return joinPoint.proceed();
+        }
+        // A JSON result cannot be returned from a resource/stream endpoint by the proxy.
+        if (ResponseEntity.class.isAssignableFrom(targetMethod.getReturnType())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
         return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
     }
