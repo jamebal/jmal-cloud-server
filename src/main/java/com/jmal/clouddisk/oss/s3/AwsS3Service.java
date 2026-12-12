@@ -17,12 +17,15 @@ import com.jmal.clouddisk.oss.PartInfo;
 import com.jmal.clouddisk.oss.PlatformOSS;
 import com.jmal.clouddisk.oss.S3ObjectSummary;
 import com.jmal.clouddisk.oss.web.model.OssConfigDTO;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.util.StreamUtils;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -90,10 +93,12 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -101,6 +106,10 @@ public class AwsS3Service implements IOssService {
 
     private static final String DEFAULT_REGION = "us-east-1";
     private static final int MAX_DELETE_OBJECTS = 1000;
+
+    // Regular AWS S3 REST endpoints only, not website, access point, CDN or S3-compatible/custom domains.
+    private static final Pattern PUBLIC_S3_REST_HOST = Pattern.compile(
+            "(?:[a-z0-9-]+\\.)*s3(?:\\.[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+)?\\.amazonaws\\.com(?:\\.cn)?");
 
     private final String bucketName;
     private final S3Client s3Client;
@@ -210,6 +219,17 @@ public class AwsS3Service implements IOssService {
     @Override
     public AbstractOssObject getAbstractOssObject(String objectName, Long rangeStart, Long rangeEnd) {
         return getAbstractOssObject(objectName, null, rangeStart, rangeEnd);
+    }
+
+    @Override
+    public ObjectHead headObject(String objectName) {
+        try {
+            HeadObjectResponse metadata = s3Client.headObject(HeadObjectRequest.builder().bucket(bucketName).key(objectName).build());
+            return new ObjectHead(objectName, metadata.contentLength(), metadata.contentType());
+        } catch (RuntimeException e) {
+            log.debug("Could not read object metadata", e);
+            return null;
+        }
     }
 
     private AbstractOssObject getAbstractOssObject(String objectName, String versionId, Long rangeStart, Long rangeEnd) {
@@ -751,6 +771,43 @@ public class AwsS3Service implements IOssService {
             log.error("Error generating presigned URL for: {}", objectName, e);
             return null;
         }
+    }
+
+    @Override
+    public URI presignBrowserAttachment(String objectName, String filename) {
+        return presignBrowserAttachment(s3Presigner, bucketName, objectName, filename);
+    }
+
+    static URI presignBrowserAttachment(S3Presigner presigner, String bucket, String objectName, String filename) {
+        try {
+            String disposition = FileResponsePolicy.attachment(filename).headers().getFirst(HttpHeaders.CONTENT_DISPOSITION);
+            GetObjectRequest request = GetObjectRequest.builder().bucket(bucket).key(objectName)
+                    .responseContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE)
+                    .responseContentDisposition(disposition)
+                    .build();
+            // Pass both overrides to the SDK before signing; never append parameters to a signed URL.
+            PresignedGetObjectRequest signed = presigner.presignGetObject(builder -> builder
+                    .signatureDuration(Duration.ofMinutes(5)).getObjectRequest(request));
+            var signedRequest = signed.httpRequest();
+            var query = signedRequest.rawQueryParameters();
+            URI target = signedRequest.getUri();
+            return signed.isBrowserExecutable() && isPublicS3RestEndpoint(target)
+                    && List.of(MediaType.APPLICATION_OCTET_STREAM_VALUE).equals(query.get("response-content-type"))
+                    && List.of(disposition).equals(query.get("response-content-disposition"))
+                    && signedRequest.firstMatchingRawQueryParameter("X-Amz-Signature")
+                            .filter(signature -> signature.matches("[0-9a-f]{64}")).isPresent()
+                    ? target : null;
+        } catch (Exception e) {
+            // Do not log a presigned URL or credentials. The application download remains available.
+            log.debug("Could not sign browser download ({})", e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static boolean isPublicS3RestEndpoint(URI uri) {
+        return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
+                && (uri.getPort() == -1 || uri.getPort() == 443) && uri.getUserInfo() == null && uri.getFragment() == null
+                && PUBLIC_S3_REST_HOST.matcher(uri.getHost().toLowerCase(Locale.ROOT)).matches();
     }
 
     @Override

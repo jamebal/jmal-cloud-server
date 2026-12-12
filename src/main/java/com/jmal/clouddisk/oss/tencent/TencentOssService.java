@@ -240,6 +240,17 @@ public class TencentOssService implements IOssService {
     }
 
     @Override
+    public ObjectHead headObject(String objectName) {
+        try {
+            ObjectMetadata metadata = cosClient.getObjectMetadata(bucketName, objectName);
+            return new ObjectHead(objectName, metadata.getContentLength(), metadata.getContentType());
+        } catch (RuntimeException e) {
+            log.debug("Could not read object metadata", e);
+            return null;
+        }
+    }
+
+    @Override
     public AbstractOssObject getAbstractOssObject(String objectName, Long rangeStart, Long rangeEnd) {
         return getAbstractOssObject(objectName, null, rangeStart, rangeEnd);
     }

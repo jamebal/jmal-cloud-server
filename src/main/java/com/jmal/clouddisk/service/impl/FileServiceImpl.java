@@ -45,13 +45,12 @@ import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.model.file.dto.FileBaseMountDTO;
 import com.jmal.clouddisk.model.file.dto.FileBaseOssPathDTO;
 import com.jmal.clouddisk.model.query.SearchDTO;
-import com.jmal.clouddisk.oss.IOssService;
-import com.jmal.clouddisk.oss.OssConfigService;
 import com.jmal.clouddisk.oss.web.WebOssCommonService;
 import com.jmal.clouddisk.oss.web.WebOssCopyFileService;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.CompressUtils;
 import com.jmal.clouddisk.util.FileContentTypeUtils;
@@ -565,7 +564,7 @@ public class FileServiceImpl implements IFileService {
                 File file = FileContentUtil.getCoverPath(pathService.getVideoCacheDir(username, id));
                 if (file.exists()) {
                     try {
-                        fileDocument.setInputStream(new FileInputStream(file));
+                        fileDocument.setInputStream(FileResponsePolicy.generatedImageStream(new FileInputStream(file)));
                     } catch (FileNotFoundException e) {
                         throw new CommonException(ExceptionType.FILE_NOT_FIND);
                     }
@@ -584,7 +583,7 @@ public class FileServiceImpl implements IFileService {
                     }
                 }
             } else {
-                fileDocument.setContentType("image/png");
+                fileDocument.setInputStream(FileResponsePolicy.generatedImageStream(fileDocument.getInputStream()));
             }
             return Optional.of(fileDocument);
         }
@@ -596,6 +595,7 @@ public class FileServiceImpl implements IFileService {
         username = userLoginHolder.getUsername();
         FileDocument fileDocument = commonFileService.getFileDocumentById(id, false);
         if (fileDocument != null && fileDocument.getInputStream() != null) {
+            fileDocument.setInputStream(FileResponsePolicy.generatedImageStream(fileDocument.getInputStream()));
             return Optional.of(fileDocument);
         }
         String ossPath = CaffeineUtil.getOssPath(Paths.get(id));
@@ -621,8 +621,7 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseEntity<InputStreamResource> getImageInputStreamResourceEntity(FileDocument fileDocument) {
-        return commonFileService.getInputStreamResourceEntity(fileDocument,
-                fileDocument.getContentType() == null ? "image/png" : fileDocument.getContentType());
+        return commonFileService.getImageInputStreamResourceEntity(fileDocument);
     }
 
     private void setMediaCover(String id, String username, FileDocument fileDocument, boolean hasOldFileDocument) {
@@ -634,7 +633,7 @@ public class FileServiceImpl implements IFileService {
             String imagePath = videoInfo.getCovertPath();
             if (!CharSequenceUtil.isBlank(imagePath)) {
                 try {
-                    fileDocument.setInputStream(new FileInputStream(imagePath));
+                    fileDocument.setInputStream(FileResponsePolicy.generatedImageStream(new FileInputStream(imagePath)));
                 } catch (FileNotFoundException e) {
                     throw new CommonException(ExceptionType.FILE_NOT_FIND);
                 }
@@ -654,7 +653,7 @@ public class FileServiceImpl implements IFileService {
             // 音频文件
             Optional.of(fileDocument).map(FileDocument::getMusic).map(Music::getCoverBase64).ifPresent(base64 -> {
                 byte[] imageBytes = Base64.getDecoder().decode(base64);
-                fileDocument.setInputStream(new ByteArrayInputStream(imageBytes));
+                fileDocument.setInputStream(FileResponsePolicy.generatedImageStream(new ByteArrayInputStream(imageBytes)));
             });
         }
         fileDocument.setContentType("image/png");
@@ -2109,17 +2108,6 @@ public class FileServiceImpl implements IFileService {
     public ResponseResult<FileController.DownloadBeforeResult> isAllowDownload(List<String> fileIds) {
         if (fileIds.isEmpty()) {
             return ResultUtil.error("文件不存在");
-        }
-        String fileId = fileIds.getFirst();
-        // 判断是否为ossPath
-        Path prePth = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePth);
-        if (ossPath != null) {
-            IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-            if (BooleanUtil.isFalse(ossService.getProxyEnabled())) {
-                String presignedUrl = WebOssService.getPresignedUrl(ossPath, prePth, true);
-                return ResultUtil.success(new FileController.DownloadBeforeResult(true, true, presignedUrl));
-            }
         }
         LogOperation logOperation = logService.getLogOperation();
         Completable.fromAction(() -> {

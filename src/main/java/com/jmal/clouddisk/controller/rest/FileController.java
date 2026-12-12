@@ -20,6 +20,7 @@ import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileNameUtils;
 import com.jmal.clouddisk.util.ResponseResult;
@@ -270,7 +271,7 @@ public class FileController {
         } else {
             responseBody = fileService.getStreamById(id);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "根据path读取simText文件")
@@ -302,7 +303,7 @@ public class FileController {
         } else {
             responseBody = fileService.previewTextByPathStream(FileNameUtils.decodeAndCheckPath(path), username);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "是否允许下载")

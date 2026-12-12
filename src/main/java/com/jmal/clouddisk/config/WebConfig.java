@@ -8,12 +8,16 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.scheduling.concurrent.ConcurrentTaskExecutor;
+import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.servlet.LocaleResolver;
 import org.springframework.web.servlet.config.annotation.*;
+import org.springframework.web.servlet.handler.SimpleUrlHandlerMapping;
 import org.springframework.web.servlet.i18n.CookieLocaleResolver;
 
 import java.io.File;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -57,8 +61,6 @@ public class WebConfig implements WebMvcConfigurer {
 		registry.addInterceptor(authInterceptor).addPathPatterns("/api/**").
 				excludePathPatterns("/api", "/api/login/**", "/api/public/**", "/articles/**", "/api/error/**", API_FILE_PREFIX + "**" , "/api/pre-file/**" , "/api/share-file/**", "/api/direct-file/**" , "/api/files/**","/api/swagger-ui/**");
 
-        registry.addInterceptor(fileInterceptor).addPathPatterns(API_FILE_PREFIX + "**").addPathPatterns("/api/files/**");
-
         registry.addInterceptor(shareFileInterceptor).addPathPatterns("/api/share-file/**");
 
         registry.addInterceptor(directFileInterceptor).addPathPatterns("/api/direct-file/{mark}/{filename}");
@@ -66,11 +68,43 @@ public class WebConfig implements WebMvcConfigurer {
         registry.addInterceptor(preFileInterceptor).addPathPatterns("/api/pre-file/**");
     }
 
+    @Bean
+    public SimpleUrlHandlerMapping uploadedFileHandlerMapping() {
+        var cors = new CorsConfiguration();
+        cors.addAllowedOrigin("*");
+        cors.addAllowedMethod("*");
+        cors.addAllowedHeader("*");
+        // /api/files/** previously fell through to the frontend resource root, not the upload root.
+        var mapping = new SimpleUrlHandlerMapping(Map.of(
+                API_FILE_PREFIX + "**", uploadedFileHandler(),
+                "/api/files/**", legacyFilesHandler()), Integer.MAX_VALUE - 2);
+        mapping.setInterceptors(localeChangeInterceptor(), fileInterceptor);
+        mapping.setCorsConfigurations(Map.of("/**", cors));
+        return mapping;
+    }
+
+    @Bean
+    public UploadedFileResourceHandler uploadedFileHandler() {
+        return protectedResourceHandler("file:" + fileProperties.getRootDir() + File.separator);
+    }
+
+    @Bean
+    public UploadedFileResourceHandler legacyFilesHandler() {
+        String location = fileProperties.getFrontendResourcePath();
+        String separator = location.endsWith("/") ? "" : "/";
+        return protectedResourceHandler("file:" + location + separator + "api/files/");
+    }
+
+    private UploadedFileResourceHandler protectedResourceHandler(String location) {
+        var handler = new UploadedFileResourceHandler();
+        handler.setLocationValues(List.of(location));
+        // Old browser/cache validators must not cause a 304 with the pre-hardening representation.
+        handler.setUseLastModified(false);
+        return handler;
+    }
+
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
-        registry.addResourceHandler(API_FILE_PREFIX + "**")
-                .addResourceLocations("file:" + fileProperties.getRootDir() + File.separator);
-
         // 前端资源
         registry.addResourceHandler("/**")
                 .addResourceLocations("file:" + fileProperties.getFrontendResourcePath());

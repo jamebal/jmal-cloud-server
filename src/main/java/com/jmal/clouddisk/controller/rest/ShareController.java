@@ -19,6 +19,7 @@ import com.jmal.clouddisk.service.IShareService;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
@@ -276,7 +277,7 @@ public class ShareController {
         } else {
             responseBody = fileService.getStreamById(fileId);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     private void validShare(HttpServletRequest request, String shareId) {

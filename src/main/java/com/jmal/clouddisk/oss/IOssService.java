@@ -4,6 +4,7 @@ import com.jmal.clouddisk.model.GridFSBO;
 import org.springframework.data.domain.Page;
 
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -19,9 +20,19 @@ public interface IOssService {
     PlatformOSS getPlatform();
 
     /**
-     * 是否启用 S3 代理功能, 启用后上传下载流量会通过jmalcloud服务中转, 默认关闭
+     * 是否启用 S3 代理功能，默认关闭。浏览器预览和无法安全签发直链的下载仍由应用代理。
      */
     Boolean getProxyEnabled();
+
+    /** Fresh metadata without opening a body stream. */
+    ObjectHead headObject(String objectName);
+
+    record ObjectHead(String key, long length, String contentType) {}
+
+    /** Only providers that can sign a fixed octet-stream attachment on a vetted, external REST endpoint opt in. */
+    default URI presignBrowserAttachment(String objectName, String filename) {
+        return null;
+    }
 
     /**
      * Webdav 获取FileInfo
