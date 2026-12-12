@@ -4,7 +4,6 @@ import com.jmal.clouddisk.annotation.LogOperatingFun;
 import com.jmal.clouddisk.annotation.Permission;
 import com.jmal.clouddisk.model.LogOperation;
 import com.jmal.clouddisk.model.query.QueryUserDTO;
-import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.model.rbac.ConsumerDTO;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.util.ResponseResult;
@@ -13,6 +12,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.WebDataBinder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -49,28 +49,38 @@ public class UserController {
         return service.delete(idList);
     }
 
+    @InitBinder("profileUpdate")
+    void bindProfileUpdate(WebDataBinder binder) {
+        binder.setAllowedFields("id", "username", "showName", "slogan", "introduction", "webpDisabled", "avatar",
+                "roles", "roles[*]", "groups", "groups[*]", "quota");
+    }
+
     @Operation(summary = "修改用户")
     @PutMapping("/update")
     @Permission("sys:user:update")
     @LogOperatingFun
-    public ResponseResult<Object> update(ConsumerDTO consumerDTO, MultipartFile blobAvatar) {
+    public ResponseResult<Object> update(@ModelAttribute("profileUpdate") ConsumerDTO consumerDTO,
+                                         @RequestParam(name = "blobAvatar", required = false) MultipartFile blobAvatar) {
         return service.update(consumerDTO, blobAvatar);
     }
 
-    @Operation(summary = "修改用户密码")
+    @Operation(summary = "修改用户密码", description = "修改本人密码须同时提交 oldPassword；只有管理员可以修改其他用户的密码。")
     @PutMapping("/update-pass")
     @Permission("sys:user:update")
     @LogOperatingFun
-    public ResponseResult<Object> updatePass(ConsumerDO consumer) {
-        return service.updatePass(consumer);
+    public ResponseResult<Object> updatePass(@RequestParam(name = "id", required = false) String id,
+                                             @RequestParam(name = "password", required = false) String password,
+                                             @RequestParam(name = "oldPassword", required = false) String oldPassword) {
+        return service.updatePass(id, password, oldPassword);
     }
 
-    @Operation(summary = "重置密码")
+    @Operation(summary = "重置密码", description = "仅管理员可为其他用户重置密码，必须提交新 password。")
     @PutMapping("/reset-pass")
     @Permission(value = "sys:user:update")
     @LogOperatingFun
-    public ResponseResult<Object> resetPass(ConsumerDO consumer) {
-        return service.resetPass(consumer);
+    public ResponseResult<Object> resetPass(@RequestParam(name = "id", required = false) String id,
+                                            @RequestParam(name = "password", required = false) String password) {
+        return service.resetPass(id, password);
     }
 
     @Operation(summary = "用户信息(自己)")
