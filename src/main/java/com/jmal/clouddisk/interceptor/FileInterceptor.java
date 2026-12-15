@@ -8,6 +8,7 @@ import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.media.ImageMagickProcessor;
 import com.jmal.clouddisk.model.file.FileDocument;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
@@ -182,6 +183,10 @@ public class FileInterceptor implements HandlerInterceptor {
         String path = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
         request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, URLDecoder.decode(path, StandardCharsets.UTF_8));
         Path uriPath = (Path) request.getAttribute(VALIDATED_PATH);
+        if (request.getAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE) instanceof FileDocument authorized) {
+            FileDocument target = getFileDocument(uriPath);
+            return target == null || !authorized.getId().equals(target.getId()) || !ShareAccess.contains(authorized, target);
+        }
         String shareKey = request.getParameter(SHARE_KEY);
         if (!CharSequenceUtil.isBlank(shareKey)) {
             return validShareFile(request, uriPath, shareKey);
@@ -206,24 +211,7 @@ public class FileInterceptor implements HandlerInterceptor {
 
     private boolean validShareFile(HttpServletRequest request, Path uriPath, String shareKey) {
         FileDocument fileDocument = commonFileService.getById(shareKey);
-        if (!isNotAllowAccess(fileDocument, request)) {
-            // 判断当前uri所属的文件是否为已分享的文件或其子文件
-            FileDocument thisFile = getFileDocument(uriPath);
-            if (thisFile == null || CharSequenceUtil.isBlank(fileDocument.getUserId())
-                    || !fileDocument.getUserId().equals(thisFile.getUserId())) {
-                return true;
-            }
-            if (thisFile.getPath().equals(fileDocument.getPath())
-                    && thisFile.getName().equals(fileDocument.getName())) {
-                return false;
-            }
-            if (Boolean.TRUE.equals(fileDocument.getIsFolder())) {
-                // 保留目录分隔符，避免 /photos 的分享授权到 /photos-private。
-                String parentPath = fileDocument.getPath() + fileDocument.getName() + File.separator;
-                return !thisFile.getPath().startsWith(parentPath);
-            }
-        }
-        return true;
+        return isNotAllowAccess(fileDocument, request) || !ShareAccess.contains(fileDocument, getFileDocument(uriPath));
     }
 
     /***

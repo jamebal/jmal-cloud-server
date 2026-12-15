@@ -102,6 +102,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
@@ -662,8 +663,28 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public void publicPackageDownload(HttpServletRequest request, HttpServletResponse response,
-            List<String> fileIdList) {
-        packageDownload(request, response, fileIdList, null);
+            List<FileDocument> files) {
+        try {
+            Path storage = Path.of(fileProperties.getRootDir()).toRealPath();
+            List<Path> paths = new ArrayList<>(files.size());
+            for (FileDocument file : files) {
+                if (file.getOssFolder() != null || CaffeineUtil.getOssPath(Path.of(file.getId())) != null) {
+                    throw new CommonException(ExceptionType.WARNING.getCode(), "暂不支持打包下载");
+                }
+                String username = userService.getUserNameById(file.getUserId());
+                Path relative = UploadPaths.userPath(username, UploadPaths.documentFolder(file));
+                Path path = UploadPaths.local(storage, relative, Boolean.TRUE.equals(file.getIsFolder()));
+                if (UploadPaths.attributes(path) == null) {
+                    throw new CommonException(ExceptionType.FILE_NOT_FIND);
+                }
+                paths.add(path);
+            }
+            String filename = files.size() == 1 ? files.getFirst().getName() : "download";
+            writePackage(request, response, filename, paths);
+        } catch (IOException e) {
+            log.error("Failed to prepare share download", e);
+            throw new CommonException(ExceptionType.FILE_NOT_FIND);
+        }
     }
 
     @Override
@@ -678,6 +699,15 @@ public class FileServiceImpl implements IFileService {
         if (filename == null) {
             return;
         }
+        List<FileBaseDTO> fileDocuments = fileDAO.findAllFileBaseDTOByIdIn(fileIdList);
+        List<Path> selectFileList = fileDocuments.stream().map(fileDoc -> {
+            String fileUsername = userService.getUserNameById(fileDoc.getUserId());
+            return Paths.get(fileProperties.getRootDir(), fileUsername, fileDoc.getPath(), fileDoc.getName());
+        }).toList();
+        writePackage(request, response, filename, selectFileList);
+    }
+
+    private void writePackage(HttpServletRequest request, HttpServletResponse response, String filename, List<Path> paths) {
         // 响应头的设置
         response.reset();
         response.setCharacterEncoding("utf-8");
@@ -685,15 +715,9 @@ public class FileServiceImpl implements IFileService {
         // 设置压缩包的名字
         setDownloadName(request, response, filename + ".zip");
 
-        List<FileBaseDTO> fileDocuments = fileDAO.findAllFileBaseDTOByIdIn(fileIdList);
-        // 选中的文件
-        List<Path> selectFileList = fileDocuments.stream().map(fileDoc -> {
-            String fileUsername = userService.getUserNameById(fileDoc.getUserId());
-            return Paths.get(fileProperties.getRootDir(), fileUsername, fileDoc.getPath(), fileDoc.getName());
-        }).toList();
         // 压缩传输
         try {
-            CompressUtils.compress(selectFileList, response.getOutputStream());
+            CompressUtils.compress(paths, response.getOutputStream());
         } catch (IOException e) {
             log.error(e.getMessage(), e);
         }
@@ -711,7 +735,7 @@ public class FileServiceImpl implements IFileService {
         String gecko = "Gecko";
         String webKit = "WebKit";
         String userAgent = request.getHeader("User-Agent");
-        if (userAgent.contains(gecko) || userAgent.contains(webKit)) {
+        if (userAgent != null && (userAgent.contains(gecko) || userAgent.contains(webKit))) {
             downloadName = new String(downloadName.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1);
         } else {
             downloadName = URLEncoder.encode(downloadName, StandardCharsets.UTF_8);

@@ -7,9 +7,11 @@ import com.jmal.clouddisk.interceptor.DirectFileInterceptor;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
 import com.jmal.clouddisk.interceptor.PreFileInterceptor;
 import com.jmal.clouddisk.interceptor.ShareFileInterceptor;
+import com.jmal.clouddisk.model.ShareDO;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.IShareService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.DirectLinkService;
@@ -72,6 +74,7 @@ class UploadedFileResponseMvcTest {
     @Autowired FileServiceImpl files;
     @Autowired CommonFileService common;
     @Autowired IUserService users;
+    @Autowired IShareService shares;
     @Autowired DirectLinkService direct;
     private MockMvc mvc;
 
@@ -173,7 +176,10 @@ class UploadedFileResponseMvcTest {
 
     @Test
     void publicViewControllersForwardToTheProtectedHandler() throws Exception {
-        fixture("actual.XML", "application/xml");
+        FileDocument file = fixture("actual.XML", "application/xml");
+        ShareAccess access = new ShareAccess(new ShareDO(), file);
+        when(shares.authorizeShare("test-token", "share-id")).thenReturn(access);
+        when(shares.requireSharedFile(access, "file-id")).thenReturn(file);
         when(files.viewFile("file-id", "file-id", "test-token", "preview")).thenReturn("forward:" + BASE + "actual.XML");
         when(files.publicViewFile("test-path", "owner-id")).thenReturn("forward:" + BASE + "actual.XML");
         var share = mvc.perform(get("/api/public/s/preview/alias.png").param("fileId", "file-id")
@@ -184,6 +190,8 @@ class UploadedFileResponseMvcTest {
         for (var view : new MvcResult[]{share, relative}) {
             protectedResponse(mvc.perform(get(view.getResponse().getForwardedUrl()).with(req -> {
                 req.setDispatcherType(DispatcherType.FORWARD);
+                req.setAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE,
+                        view.getRequest().getAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE));
                 return req;
             }))).andExpect(status().isOk()).andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
                     .andExpect(result -> assertDownload("actual.XML", result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
@@ -203,6 +211,7 @@ class UploadedFileResponseMvcTest {
 
         FileDocument cover = fixture("music.mp3", "audio/mpeg");
         cover.setInputStream(FileResponsePolicy.generatedImageStream(new ByteArrayInputStream(PNG)));
+        doReturn(cover).when(common).getById("file-id");
         when(files.coverOfMedia("file-id", "test-owner")).thenReturn(Optional.of(cover));
         protectedResponse(mvc.perform(get("/api/public/s/view/cover").param("id", "file-id").param("name", "test-owner")))
                 .andExpect(status().isOk()).andExpect(content().contentType(MediaType.IMAGE_PNG)).andExpect(content().bytes(PNG))

@@ -129,6 +129,7 @@ class FileAccessTest {
         document.setIsFolder(folder);
         document.setIsShare(true);
         FileDocument target = new FileDocument();
+        target.setId(sharedPath.equals(targetPath) && sharedName.equals(targetName) ? "file-id" : "target-file");
         target.setUserId(targetOwner);
         target.setPath(targetPath);
         target.setName(targetName);
@@ -159,6 +160,22 @@ class FileAccessTest {
         assertFalse(interceptor.preHandle(request, response, new Object()));
         assertEquals(403, response.getStatus());
         verifyNoInteractions(files, oss);
+    }
+
+    @Test
+    void authorizedPublicForwardCannotBeUsedForAnotherFile() throws Exception {
+        FileDocument target = new FileDocument();
+        target.setId("unrelated");
+        target.setUserId("bob-id");
+        target.setPath("/photos/");
+        target.setName("different.jpg");
+        when(files.getFileDocumentByPathAndName("/photos/", "different.jpg", "bob", true)).thenReturn(target);
+        MockHttpServletRequest request = request("/api/file/bob/photos/different.jpg");
+        request.setAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE, document);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertFalse(interceptor.preHandle(request, response, new Object()));
+        assertEquals(403, response.getStatus());
+        verifyNoInteractions(auth, oss, shares);
     }
 
     @ParameterizedTest

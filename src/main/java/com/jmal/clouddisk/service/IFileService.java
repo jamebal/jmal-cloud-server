@@ -191,9 +191,9 @@ public interface IFileService {
      * 分享里的打包下载
      * @param request 请求
      * @param response 响应
-     * @param fileIdList 文件id列表
+     * @param files 已授权的文件
      */
-    void publicPackageDownload(HttpServletRequest request, HttpServletResponse response, List<String> fileIdList);
+    void publicPackageDownload(HttpServletRequest request, HttpServletResponse response, List<FileDocument> files);
 
     /**
      * 打包下载

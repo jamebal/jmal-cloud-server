@@ -34,7 +34,7 @@ class ShareCodeAccessTest {
     private final CommonFileService commonFiles = mock(CommonFileService.class);
     private final ShareServiceImpl service = new ShareServiceImpl(null, dao, files, commonFiles,
             mock(IWebsiteSettingDAO.class), users, null, login, null);
-    private final ShareController controller = new ShareController(service, null, null, null, null, null, login);
+    private final ShareController controller = new ShareController(service, null, null, null, null, login);
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     private ShareDO share;
 
