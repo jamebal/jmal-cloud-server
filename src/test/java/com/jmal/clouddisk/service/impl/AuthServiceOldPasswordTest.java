@@ -42,7 +42,7 @@ class AuthServiceOldPasswordTest {
     private final MessageUtil messages = mock(MessageUtil.class);
     private final AuthServiceImpl auth = new AuthServiceImpl(mock(ILdapConfigDAO.class), login, users, messages,
             mock(TotpService.class), mock(TextEncryptor.class), mock(SettingService.class),
-            new OldPasswordAttemptLimiter(ticker::get));
+            new OldPasswordAttemptLimiter(ticker::get), new MfaPreAuthTokenStore(ticker::get));
 
     @BeforeEach
     void setUp() {

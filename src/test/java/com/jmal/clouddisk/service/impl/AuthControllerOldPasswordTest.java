@@ -144,6 +144,7 @@ class AuthControllerOldPasswordTest {
     @EnableWebMvc
     @ImportAutoConfiguration(AopAutoConfiguration.class)
     @Import({WebConfig.class, FileProperties.class, AuthInterceptor.class, UserLoginHolder.class,
-            PermissionAspect.class, AuthController.class, AuthServiceImpl.class, OldPasswordAttemptLimiter.class})
+            PermissionAspect.class, AuthController.class, AuthServiceImpl.class, OldPasswordAttemptLimiter.class,
+            MfaPreAuthTokenStore.class})
     static class MvcConfig { }
 }

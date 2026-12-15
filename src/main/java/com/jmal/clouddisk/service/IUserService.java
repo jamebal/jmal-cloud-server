@@ -136,6 +136,8 @@ public interface IUserService {
 
     void enableMfa(String userId, String secret);
 
+    boolean enableMfaIfDisabled(String userId, String rawSecret);
+
     void disableMfa(String userId);
 
     String getUsername(String userId);

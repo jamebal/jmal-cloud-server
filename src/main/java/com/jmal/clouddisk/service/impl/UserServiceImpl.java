@@ -47,6 +47,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -60,6 +61,14 @@ import java.util.List;
 public class UserServiceImpl implements IUserService {
 
     public static final String COLLECTION_NAME = "user";
+
+    private static final int MFA_ENABLE_LOCK_COUNT = 64;
+
+    private final Object[] mfaEnableLocks = new Object[MFA_ENABLE_LOCK_COUNT];
+
+    {
+        Arrays.setAll(mfaEnableLocks, index -> new Object());
+    }
 
     private final IUserDAO userDAO;
 
@@ -535,6 +544,21 @@ public class UserServiceImpl implements IUserService {
         update.set(UserField.MFA_SECRET.getLogical(), encryptedSecret);
         update.set(UserField.MFA_ENABLED.getLogical(), true);
         updateConsumer(userId, query, update);
+    }
+
+    @Override
+    public boolean enableMfaIfDisabled(String userId, String rawSecret) {
+        if (CharSequenceUtil.hasBlank(userId, rawSecret)) {
+            return false;
+        }
+        synchronized (mfaEnableLocks[Math.floorMod(userId.hashCode(), MFA_ENABLE_LOCK_COUNT)]) {
+            ConsumerDO consumerDO = commonUserService.getUserInfoByIdNoCache(userId);
+            if (consumerDO == null || BooleanUtil.isTrue(consumerDO.getMfaEnabled())) {
+                return false;
+            }
+            enableMfa(userId, rawSecret);
+            return true;
+        }
     }
 
     @Override

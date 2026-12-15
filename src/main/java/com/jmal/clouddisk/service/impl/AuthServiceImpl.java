@@ -1,6 +1,5 @@
 package com.jmal.clouddisk.service.impl;
 
-import cn.hutool.core.date.LocalDateTimeUtil;
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.thread.ThreadUtil;
 import cn.hutool.core.util.BooleanUtil;
@@ -15,6 +14,7 @@ import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.model.rbac.ConsumerDTO;
 import com.jmal.clouddisk.service.IAuthService;
 import com.jmal.clouddisk.service.IUserService;
+import com.jmal.clouddisk.service.impl.MfaPreAuthTokenStore.Purpose;
 import com.jmal.clouddisk.util.*;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -66,6 +66,8 @@ public class AuthServiceImpl implements IAuthService {
 
     private final OldPasswordAttemptLimiter oldPasswordAttemptLimiter;
 
+    private final MfaPreAuthTokenStore mfaPreAuthTokenStore;
+
     public String loginError() {
         return messageUtil.getMessage("login.error");
     }
@@ -107,85 +109,102 @@ public class AuthServiceImpl implements IAuthService {
 
     @Override
     public ResponseResult<Object> login(HttpServletRequest request, HttpServletResponse response, ConsumerDTO consumerDTO) {
+        if (consumerDTO == null || CharSequenceUtil.isBlank(consumerDTO.getUsername())) {
+            return ResultUtil.error(loginError());
+        }
+        String requestedUsername = consumerDTO.getUsername();
         String password = consumerDTO.getPassword();
-        ConsumerDO consumerDO = userService.getUserInfoByUsername(consumerDTO.getUsername());
+        ConsumerDO consumerDO = userService.getUserInfoByUsername(requestedUsername);
         if (consumerDO == null) {
             if (ldapTemplate != null && BooleanUtil.isTrue(ldapEnable)) {
                 // ldap登录
                 return ldapLogin(request, response, consumerDTO);
             }
             return ResultUtil.error(loginError());
-        } else {
-            String hashPassword = consumerDO.getPassword();
-            if (!CharSequenceUtil.isBlank(password) && PasswordHash.validatePassword(password, hashPassword)) {
-                // 密码正确, 检查MFA状态
-                if (BooleanUtil.isTrue(consumerDO.getMfaEnabled())) {
-                    // 需要MFA验证。生成一个短期的、有范围的“预授权Token”
-                    String mfaToken = getMfaToken(consumerDTO, hashPassword);
-                    return ResultUtil.success(new LoginResponse(null, true, mfaToken));
-                } else {
-                    // 检查是否强制启用多因素认证
-                    if (settingService.getMfaForceEnable()) {
-                        String mfaToken = getMfaToken(consumerDTO, hashPassword);
-                        return ResultUtil.success(new LoginResponse(true, null, mfaToken));
-                    } else {
-                        // 无需MFA，直接登录成功
-                        return loginValidSuccess(request, response, consumerDTO, consumerDO);
-                    }
-                }
-            }
         }
-        return ResultUtil.error(loginError());
+        if (consumerDO.getUsername() == null || !consumerDO.getUsername().equals(requestedUsername)) {
+            return ResultUtil.error(loginError());
+        }
+        if (CharSequenceUtil.isBlank(password) || CharSequenceUtil.isBlank(consumerDO.getPassword())
+                || !PasswordHash.validatePassword(password, consumerDO.getPassword())) {
+            return ResultUtil.error(loginError());
+        }
+        return completePasswordLogin(request, response, consumerDTO, consumerDO);
     }
 
-    private static String getMfaToken(ConsumerDTO consumerDTO, String hashPassword) {
-        return TokenUtil.createToken(consumerDTO.getUsername(), hashPassword, LocalDateTimeUtil.now().plusMinutes(5));
+    private ResponseResult<Object> completePasswordLogin(HttpServletRequest request, HttpServletResponse response,
+                                                         ConsumerDTO consumerDTO, ConsumerDO consumerDO) {
+        if (BooleanUtil.isTrue(consumerDO.getMfaEnabled())) {
+            String mfaToken = mfaPreAuthTokenStore.issue(consumerDO.getUsername(), consumerDO.getPassword(), Purpose.VERIFY);
+            return ResultUtil.success(new LoginResponse(null, true, mfaToken));
+        }
+        if (settingService.getMfaForceEnable()) {
+            String mfaToken = mfaPreAuthTokenStore.issue(consumerDO.getUsername(), consumerDO.getPassword(), Purpose.INIT_ENROLL);
+            return ResultUtil.success(new LoginResponse(true, null, mfaToken));
+        }
+        return loginValidSuccess(request, response, consumerDTO, consumerDO);
     }
 
     @Override
     public ResponseResult<Object> verifyTotp(HttpServletRequest request, HttpServletResponse response, ConsumerDTO consumerDTO) {
-        // 验证预授权Token
-        ResponseResult<Object> result = verifyMafToken(consumerDTO);
-        if (result != null) return result;
-        // 验证TOTP码
-        if (totpService.isCodeInvalid(consumerDTO.getMfaCode(), consumerDTO.getUsername())) {
-            return ResultUtil.error(messageUtil.getMessage("login.mfaError"));
+        if (consumerDTO == null || CharSequenceUtil.hasBlank(consumerDTO.getUsername(), consumerDTO.getMfaToken(), consumerDTO.getMfaCode())) {
+            return mfaError();
         }
-        ConsumerDO consumerDO = userService.getUserInfoByUsername(consumerDTO.getUsername());
+        String requestedUsername = consumerDTO.getUsername();
+        String token = consumerDTO.getMfaToken();
+        if (!mfaPreAuthTokenStore.hasActiveToken(token, requestedUsername, Purpose.VERIFY)) {
+            return mfaError();
+        }
+        ConsumerDO consumerDO = userService.getUserInfoByUsername(requestedUsername);
+        if (consumerDO == null || consumerDO.getUsername() == null || !consumerDO.getUsername().equals(requestedUsername)
+                || !BooleanUtil.isTrue(consumerDO.getMfaEnabled()) || CharSequenceUtil.isBlank(consumerDO.getPassword())) {
+            return mfaError();
+        }
+        if (!mfaPreAuthTokenStore.tryConsume(token, consumerDO.getUsername(), Purpose.VERIFY,
+                consumerDO.getPassword(), () -> !totpService.isCodeInvalid(consumerDTO.getMfaCode(), consumerDO.getUsername()))) {
+            return mfaError();
+        }
         return loginValidSuccess(request, response, consumerDTO, consumerDO);
     }
 
     @Override
     public ResponseResult<Object> initVerifyTotp(HttpServletRequest request, HttpServletResponse response, ConsumerDTO consumerDTO) {
-        // 验证预授权Token
-        ResponseResult<Object> result = verifyMafToken(consumerDTO);
-        if (result != null) return result;
-
-        // 使用前端传回的secret和用户输入的code进行验证
-        if (!totpService.isRawCodeValid(consumerDTO.getMfaSecret(), consumerDTO.getMfaCode())) {
-            return ResultUtil.error(messageUtil.getMessage("login.mfaError"));
+        if (consumerDTO == null || CharSequenceUtil.hasBlank(consumerDTO.getUsername(), consumerDTO.getMfaToken(),
+                consumerDTO.getMfaSecret(), consumerDTO.getMfaCode())) {
+            return mfaError();
         }
 
-        // 验证成功！将密钥与用户绑定并启用MFA
-        userService.enableMfa(userService.getUserIdByUserName(consumerDTO.getUsername()), consumerDTO.getMfaSecret());
+        String requestedUsername = consumerDTO.getUsername();
+        String token = consumerDTO.getMfaToken();
+        if (!mfaPreAuthTokenStore.hasActiveToken(token, requestedUsername, Purpose.INIT_ENROLL)) {
+            return mfaError();
+        }
 
-        ConsumerDO consumerDO = userService.getUserInfoByUsername(consumerDTO.getUsername());
+        ConsumerDO consumerDO = userService.getUserInfoByUsername(requestedUsername);
+        if (consumerDO == null || consumerDO.getUsername() == null || !consumerDO.getUsername().equals(requestedUsername)
+                || BooleanUtil.isTrue(consumerDO.getMfaEnabled()) || !settingService.getMfaForceEnable()
+                || CharSequenceUtil.isBlank(consumerDO.getPassword())) {
+            mfaPreAuthTokenStore.invalidateIfMatches(token, requestedUsername, Purpose.INIT_ENROLL);
+            return mfaError();
+        }
+
+        if (!mfaPreAuthTokenStore.tryConsume(token, consumerDO.getUsername(), Purpose.INIT_ENROLL, consumerDO.getPassword(),
+                () -> totpService.isRawCodeValid(consumerDTO.getMfaSecret(), consumerDTO.getMfaCode()))) {
+            return mfaError();
+        }
+        if (!userService.enableMfaIfDisabled(consumerDO.getId(), consumerDTO.getMfaSecret())) {
+            return mfaError();
+        }
         return loginValidSuccess(request, response, consumerDTO, consumerDO);
     }
 
-    private ResponseResult<Object> verifyMafToken(ConsumerDTO consumerDTO) {
-        // 验证预授权Token
-        String hashPassword = userService.getHashPasswordUserName(consumerDTO.getUsername());
-        String username = TokenUtil.getTokenKey(consumerDTO.getMfaToken(), hashPassword);
-        if (CharSequenceUtil.isBlank(username) || !consumerDTO.getUsername().equals(username)) {
-            return ResultUtil.error(messageUtil.getMessage("login.mfaError"));
-        }
-        return null;
+    private ResponseResult<Object> mfaError() {
+        return ResultUtil.error(messageUtil.getMessage("login.mfaError"));
     }
 
     private static ResponseResult<Object> loginValidSuccess(HttpServletRequest request, HttpServletResponse response, ConsumerDTO userDTO, ConsumerDO consumerDO) {
         Map<String, String> map = new HashMap<>(3);
-        String username = userDTO.getUsername();
+        String username = consumerDO.getUsername();
         String hashPassword = consumerDO.getPassword();
         boolean rememberMe = BooleanUtil.isTrue(userDTO.getRememberMe());
         String jmalToken = AuthInterceptor.generateJmalToken(hashPassword, username);
@@ -209,7 +228,7 @@ public class AuthServiceImpl implements IAuthService {
             consumerDTO.setRoles(ldapConfigDO.getDefaultRoleList());
             consumerDTO.setShowName(consumerDTO.getUsername());
             ConsumerDO consumerDO = userService.add(consumerDTO);
-            return loginValidSuccess(request, response, consumerDTO, consumerDO);
+            return completePasswordLogin(request, response, consumerDTO, consumerDO);
         }
         return ResultUtil.error(loginError());
     }

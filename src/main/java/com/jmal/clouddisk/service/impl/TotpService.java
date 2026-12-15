@@ -50,18 +50,18 @@ public class TotpService {
     /**
      * 验证用户提供的TOTP码是否有效。
      * @param code 用户输入的6位数字码
-     * @return 如果验证通过则返回true，否则返回false
+     * @return 如果验证码无效则返回true，否则返回false
      */
     public boolean isCodeInvalid(String code, String username) {
-        ConsumerDO consumerDO = userService.getUserInfoByUsername(username);
-        if (consumerDO == null) {
+        if (CharSequenceUtil.hasBlank(code, username)) {
             return true;
         }
-        if (BooleanUtil.isTrue(consumerDO.getMfaEnabled())) {
-            String decryptedSecret = textEncryptor.decrypt(consumerDO.getMfaSecret());
-            return !codeVerifier.isValidCode(decryptedSecret, code);
+        ConsumerDO consumerDO = userService.getUserInfoByUsername(username);
+        if (consumerDO == null || !BooleanUtil.isTrue(consumerDO.getMfaEnabled())
+                || CharSequenceUtil.isBlank(consumerDO.getMfaSecret())) {
+            return true;
         }
-        return true;
+        return !isRawCodeValid(textEncryptor.decrypt(consumerDO.getMfaSecret()), code);
     }
 
     /**
@@ -71,6 +71,6 @@ public class TotpService {
      * @return 如果验证通过则返回true，否则返回false
      */
     public boolean isRawCodeValid(String decryptedSecret, String code) {
-        return codeVerifier.isValidCode(decryptedSecret, code);
+        return !CharSequenceUtil.hasBlank(decryptedSecret, code) && codeVerifier.isValidCode(decryptedSecret, code);
     }
 }
