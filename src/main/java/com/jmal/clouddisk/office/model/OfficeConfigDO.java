@@ -33,8 +33,8 @@ public class OfficeConfigDO extends AuditableTimeEntity implements Reflective {
         officeConfigDTO.setDocumentServer(this.documentServer);
         officeConfigDTO.setCallbackServer(this.callbackServer);
         officeConfigDTO.setFormat(this.format);
-        officeConfigDTO.setTokenEnabled(this.tokenEnabled);
-        if (this.tokenEnabled && this.secret != null) {
+        officeConfigDTO.setTokenEnabled(Boolean.TRUE.equals(this.tokenEnabled));
+        if (officeConfigDTO.isTokenEnabled() && this.secret != null) {
             officeConfigDTO.setSecret(textEncryptor.decrypt(this.secret));
         }
         return officeConfigDTO;

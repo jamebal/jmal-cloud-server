@@ -3,7 +3,6 @@ package com.jmal.clouddisk.service.impl;
 import cn.hutool.core.convert.Convert;
 import cn.hutool.core.date.LocalDateTimeUtil;
 import cn.hutool.core.io.FileUtil;
-import cn.hutool.core.io.file.PathUtil;
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.RandomUtil;
@@ -32,6 +31,7 @@ import com.jmal.clouddisk.model.UploadImageResult;
 import com.jmal.clouddisk.model.Urlset;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
+import com.jmal.clouddisk.util.ImageExifUtil;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.model.rbac.UserLoginContext;
 import com.jmal.clouddisk.service.Constants;
@@ -63,7 +63,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -373,32 +372,36 @@ public class MarkdownServiceImpl implements IMarkdownService {
 
     @Override
     public ResponseResult<Object> editMarkdown(ArticleParamDTO upload) {
-        // 参数判断
-        if (fileDAO.existsByNameAndIdNotIn(upload.getFilename(), upload.getFileId())) {
-            return ResultUtil.warning("该标题已存在");
-        }
-        boolean isUpdate = false;
+        String username = userLoginHolder.getUsername();
+        String userId = userLoginHolder.getUserId();
+        requireMarkdownCaller(username, userId);
+        upload.setUsername(username);
+        upload.setUserId(userId);
+        boolean isUpdate = CharSequenceUtil.isNotBlank(upload.getFileId());
         LocalDateTime nowDate = LocalDateTime.now(TimeUntils.ZONE_ID);
         LocalDateTime uploadDate = nowDate;
         if (upload.getUploadDate() != null) {
             uploadDate = upload.getUploadDate();
         }
         FileDocument fileDocument = new FileDocument();
-        if (CharSequenceUtil.isNotBlank(upload.getFileId())) {
-            isUpdate = true;
+        if (isUpdate) {
             fileDocument = articleDAO.findByFileId(upload.getFileId(), Constants.CONTENT_TEXT, Constants.CONTENT_DRAFT, Constants.CONTENT_HTML);
             if (fileDocument == null) {
                 return ResultUtil.warning("该文档不存在");
             }
+            checkMarkdownOwner(userId, fileDocument);
             if (CommonFileService.isLock(new FileBaseDTO(fileDocument))) {
                 throw new CommonException(ExceptionType.LOCKED_RESOURCES);
             }
         } else {
             fileDocument.setId(new ObjectId().toHexString());
         }
-        String filename = upload.getFilename();
-        // 同步文档文件
-        String currentDirectory = syncDocFile(upload, uploadDate, fileDocument, filename);
+        String requestedName = UploadPaths.segment(upload.getFilename());
+        String filename = isUpdate && Boolean.TRUE.equals(upload.getIsDraft()) ? fileDocument.getName() : requestedName;
+        if (fileDAO.existsByNameAndIdNotIn(filename, upload.getFileId())) {
+            return ResultUtil.warning("该标题已存在");
+        }
+        String currentDirectory = syncDocFile(upload, uploadDate, fileDocument, filename, isUpdate);
         fileDocument.setSuffix(MyFileUtils.extName(filename));
         fileDocument.setUserId(upload.getUserId());
         fileDocument.setUpdateDate(nowDate);
@@ -425,42 +428,56 @@ public class MarkdownServiceImpl implements IMarkdownService {
         return ResultUtil.success(upload.getFileId());
     }
 
-    /***
-     * 同步文档文件
-     * @param upload ArticleParamDTO
-     * @param uploadDate 发布日期
-     * @param fileDocument FileDocument
-     * @param filename filename
-     * @return currentDirectory
-     */
-    private String syncDocFile(ArticleParamDTO upload, LocalDateTime uploadDate, FileDocument fileDocument, String filename) {
-        String currentDirectory;
-        if (!CharSequenceUtil.isBlank(upload.getCurrentDirectory())) {
-            currentDirectory = commonFileService.getUserDirectory(upload.getCurrentDirectory());
-        } else {
-            Path docPaths = Paths.get(fileProperties.getDocumentDir(), TimeUntils.getFileTimeStrOfMonth(uploadDate));
-            // docImagePaths 不存在则新建
-            commonUserFileService.upsertFolder(docPaths, upload.getUsername(), upload.getUserId());
-            currentDirectory = commonFileService.getUserDirectory(docPaths.toString());
-        }
-        // 文档为草稿时，文件名使用草稿的文件名
-        if (!StrUtil.isBlankIfStr(upload.getIsDraft()) && upload.getIsDraft() && !CharSequenceUtil.isBlank(fileDocument.getName())) {
-            filename = fileDocument.getName();
-        }
-        File file = Paths.get(fileProperties.getRootDir(), upload.getUsername(), currentDirectory, filename).toFile();
-        FileUtil.writeString(upload.getContentText(), file, StandardCharsets.UTF_8);
-        // 当有文件名或文件路径改变的话则把历史文件删掉
-        // 文件名是否改变
-        boolean isChangeFileName = !CharSequenceUtil.isBlank(fileDocument.getName()) && !filename.equals(fileDocument.getName());
-        // 文件路径是否改变
-        boolean isChangePath = !CharSequenceUtil.isBlank(fileDocument.getPath()) && !currentDirectory.equals(fileDocument.getPath());
-        if (isChangeFileName || isChangePath) {
-            Path oldPath = Paths.get(fileProperties.getRootDir(), upload.getUsername(), fileDocument.getPath(), fileDocument.getName());
-            if (Files.exists(oldPath)) {
-                PathUtil.del(oldPath);
+    private String syncDocFile(ArticleParamDTO upload, LocalDateTime uploadDate, FileDocument document,
+                               String filename, boolean isUpdate) {
+        String requestedDirectory = upload.getCurrentDirectory();
+        Path requested = requestedDirectory == null ? null : UploadPaths.directory(requestedDirectory);
+        boolean monthlyDirectory = !isUpdate && requested == null;
+        Path directory = isUpdate ? UploadPaths.directory(document.getPath())
+                : monthlyDirectory ? UploadPaths.directory(fileProperties.getDocumentDir())
+                        .resolve(TimeUntils.getFileTimeStrOfMonth(uploadDate)) : requested;
+        String username = upload.getUsername();
+        try {
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            if (requested != null) {
+                UploadPaths.local(root, UploadPaths.userPath(username, requested), true);
             }
+            Path relative = UploadPaths.userPath(username, directory);
+            Path target = UploadPaths.local(root, relative.resolve(UploadPaths.segment(filename)), false);
+            Path previous = isUpdate
+                    ? UploadPaths.local(root, relative.resolve(UploadPaths.segment(document.getName())), false) : null;
+            if (monthlyDirectory) {
+                commonUserFileService.upsertFolder(directory, username, upload.getUserId());
+            }
+            Files.createDirectories(target.getParent());
+            boolean replace = target.equals(previous);
+            if (replace) {
+                Files.writeString(target, upload.getContentText(), StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+            } else {
+                Files.writeString(target, upload.getContentText(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            }
+            if (previous != null && !replace) {
+                Files.deleteIfExists(previous);
+            }
+            return directory.toString().isEmpty() ? File.separator : File.separator + directory + File.separator;
+        } catch (IOException e) {
+            throw new CommonException(ExceptionType.WARNING.getCode(), "保存文档失败");
         }
-        return currentDirectory;
+    }
+
+    private static void requireMarkdownCaller(String username, String userId) {
+        if (CharSequenceUtil.isBlank(username) || CharSequenceUtil.isBlank(userId)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        UploadPaths.segment(username);
+    }
+
+    private static void checkMarkdownOwner(String userId, FileDocument document) {
+        if (!userId.equals(document.getUserId()) || document.getMountFileId() != null
+                || Boolean.TRUE.equals(document.getIsFolder())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
     }
 
     @Override
@@ -486,23 +503,31 @@ public class MarkdownServiceImpl implements IMarkdownService {
     @Override
     public ResponseResult<Object> editTextByPath(UploadApiParamDTO upload) {
         commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(), OperationPermission.PUT);
-        File file = new File(Paths.get(fileProperties.getRootDir(), upload.getUsername(), upload.getRelativePath()).toString());
-        if (!file.exists()) {
-            throw new CommonException(ExceptionType.FILE_NOT_FIND);
+        Path relative = UploadPaths.directory(upload.getRelativePath());
+        if (relative.toString().isEmpty()) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
         }
-        if (CommonFileService.isLock(file, fileProperties.getRootDir(), upload.getUsername())) {
-            throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+        try {
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            Path file = UploadPaths.local(root, UploadPaths.userPath(upload.getUsername(), relative), false);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                throw new CommonException(ExceptionType.FILE_NOT_FIND);
+            }
+            if (CommonFileService.isLock(file.toFile(), root.toString(), upload.getUsername())) {
+                throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+            }
+            Files.writeString(file, upload.getContentText(), StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            throw new CommonException(ExceptionType.WARNING.getCode(), "保存文档失败");
         }
         String userId = userService.getUserIdByUserName(upload.getUsername());
-        FileUtil.writeString(upload.getContentText(), file, StandardCharsets.UTF_8);
         // 文件操作日志
         logService.asyncAddLogFileOperation(upload.getUsername(), upload.getRelativePath(), "修改文件");
         // 修改文件之后保存历史版本
         String operator = userLoginHolder.getUsername();
         Completable.fromAction(() -> {
-                    Path userRootPath = Paths.get(fileProperties.getRootDir(), upload.getUsername());
-                    Path relativeNioPath = userRootPath.relativize(file.toPath());
-                    eventPublisher.publishEvent(new FileVersionEvent(this, upload.getUsername(), relativeNioPath.toString(), userId, operator));
+                    eventPublisher.publishEvent(new FileVersionEvent(this, upload.getUsername(), relative.toString(), userId, operator));
                 }).subscribeOn(Schedulers.io())
                 .doOnError(e -> log.error(e.getMessage(), e))
                 .onErrorComplete()
@@ -513,11 +538,17 @@ public class MarkdownServiceImpl implements IMarkdownService {
 
     @Override
     public ResponseResult<Object> uploadMarkdownImage(UploadImageDTO upload) throws CommonException {
+        String username = userLoginHolder.getUsername();
+        String userId = userLoginHolder.getUserId();
+        requireMarkdownCaller(username, userId);
+        upload.setUsername(username);
+        upload.setUserId(userId);
+        Path directory = getDocImagePaths(upload);
         List<UploadImageResult> list = new ArrayList<>();
         MultipartFile[] multipartFiles = upload.getFiles();
         if (multipartFiles != null) {
             for (MultipartFile multipartFile : multipartFiles) {
-                list.add(uploadImage(upload, multipartFile));
+                list.add(uploadImage(upload, directory, multipartFile));
             }
         }
         return ResultUtil.success(list);
@@ -591,27 +622,27 @@ public class MarkdownServiceImpl implements IMarkdownService {
      *    "filename2": "filepath2"
      *    }
      */
-    private UploadImageResult uploadImage(UploadImageDTO upload, MultipartFile multipartFile) {
+    private UploadImageResult uploadImage(UploadImageDTO upload, Path docImagePaths, MultipartFile multipartFile) {
         String originalFilename = FileNameUtils.validateAndSanitizeFilename(multipartFile.getOriginalFilename());
-        String fileName = TimeUntils.getFileTimeStrOfDay() + originalFilename;
-
-        Path docImagePaths = getDocImagePaths(upload);
+        String fileName = UploadPaths.segment(TimeUntils.getFileTimeStrOfDay() + originalFilename);
         String username = upload.getUsername();
         String userId = upload.getUserId();
 
-        // docImagePaths 不存在则新建
-        commonUserFileService.upsertFolder(docImagePaths, username, userId);
-
-        File newFile = null;
         try (InputStream inputStream = multipartFile.getInputStream()) {
-            newFile = commonUserFileService.createFileWithConversion(fileName, username, docImagePaths, inputStream);
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            Path directory = UploadPaths.userPath(username, docImagePaths);
+            UploadPaths.local(root, directory.resolve(fileName), false);
+            String extension = FileUtil.getSuffix(fileName);
+            if (!Constants.SUFFIX_WEBP.equals(extension) && ImageExifUtil.needToHandle(extension)) {
+                String webpName = StrUtil.removeSuffix(fileName, "." + extension) + Constants.POINT_SUFFIX_WEBP;
+                UploadPaths.local(root, directory.resolve(webpName), false);
+            }
+            commonUserFileService.upsertFolder(docImagePaths, username, userId);
+            File newFile = commonUserFileService.createFileWithConversion(fileName, username, docImagePaths, inputStream);
             String fileId = commonUserFileService.createFile(username, newFile, userId, true);
             String filepath = getFileShareUrl(fileId, newFile);
             return new UploadImageResult(null, null, fileId, newFile.getName(), filepath);
         } catch (IOException e) {
-            if (newFile != null && newFile.exists()) {
-                FileUtil.del(newFile);
-            }
             log.error("Failed to upload image: {}", originalFilename, e);
             throw new CommonException(ExceptionType.WARNING, "上传失败: " + e.getMessage());
         }
@@ -631,9 +662,11 @@ public class MarkdownServiceImpl implements IMarkdownService {
             if (fileDocument == null) {
                 throw new CommonException(ExceptionType.FILE_NOT_FIND);
             }
-            docImagePaths = Paths.get(fileDocument.getPath());
+            checkMarkdownOwner(upload.getUserId(), fileDocument);
+            UploadPaths.segment(fileDocument.getName());
+            docImagePaths = UploadPaths.directory(fileDocument.getPath());
         } else {
-            docImagePaths = Paths.get(fileProperties.getDocumentImgDir(), TimeUntils.getFileTimeStrOfMonth());
+            docImagePaths = UploadPaths.directory(fileProperties.getDocumentImgDir()).resolve(TimeUntils.getFileTimeStrOfMonth());
         }
         return docImagePaths;
     }

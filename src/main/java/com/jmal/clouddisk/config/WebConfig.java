@@ -59,7 +59,7 @@ public class WebConfig implements WebMvcConfigurer {
         registry.addInterceptor(localeChangeInterceptor());
 
 		registry.addInterceptor(authInterceptor).addPathPatterns("/api/**").
-				excludePathPatterns("/api", "/api/login/**", "/api/public/**", "/articles/**", "/api/error/**", API_FILE_PREFIX + "**" , "/api/pre-file/**" , "/api/share-file/**", "/api/direct-file/**" , "/api/files/**","/api/swagger-ui/**");
+				excludePathPatterns("/api", "/api/login/**", "/api/public/**", "/api/office/track", "/articles/**", "/api/error/**", API_FILE_PREFIX + "**" , "/api/pre-file/**" , "/api/share-file/**", "/api/direct-file/**" , "/api/files/**","/api/swagger-ui/**");
 
         registry.addInterceptor(shareFileInterceptor).addPathPatterns("/api/share-file/**");
 
@@ -85,18 +85,18 @@ public class WebConfig implements WebMvcConfigurer {
 
     @Bean
     public UploadedFileResourceHandler uploadedFileHandler() {
-        return protectedResourceHandler("file:" + fileProperties.getRootDir() + File.separator);
+        return protectedResourceHandler("file:" + fileProperties.getRootDir() + File.separator, true);
     }
 
     @Bean
     public UploadedFileResourceHandler legacyFilesHandler() {
         String location = fileProperties.getFrontendResourcePath();
         String separator = location.endsWith("/") ? "" : "/";
-        return protectedResourceHandler("file:" + location + separator + "api/files/");
+        return protectedResourceHandler("file:" + location + separator + "api/files/", false);
     }
 
-    private UploadedFileResourceHandler protectedResourceHandler(String location) {
-        var handler = new UploadedFileResourceHandler();
+    private UploadedFileResourceHandler protectedResourceHandler(String location, boolean requireLocalPath) {
+        var handler = new UploadedFileResourceHandler(requireLocalPath);
         handler.setLocationValues(List.of(location));
         // Old browser/cache validators must not cause a 304 with the pre-hardening representation.
         handler.setUseLastModified(false);

@@ -13,9 +13,9 @@ import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
-import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.FileNameUtils;
+import com.jmal.clouddisk.util.UploadPaths;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -75,6 +75,8 @@ public class FileInterceptor implements HandlerInterceptor {
      */
     private static final int MIN_COUNT = 3;
 
+    public static final String LOCAL_FILE = FileInterceptor.class.getName() + ".localFile";
+
     private static final String VALIDATED_PATH = FileInterceptor.class.getName() + ".path";
 
     private final FileProperties fileProperties;
@@ -93,7 +95,7 @@ public class FileInterceptor implements HandlerInterceptor {
     public boolean preHandle(@NotNull HttpServletRequest request, @NotNull HttpServletResponse response, @NotNull Object handler) throws IOException {
         Path validatedPath;
         try {
-            String decodedPath = URLDecoder.decode(request.getRequestURI(), StandardCharsets.UTF_8);
+            String decodedPath = URLDecoder.decodeForPath(request.getRequestURI(), StandardCharsets.UTF_8);
             FileNameUtils.checkPath(decodedPath);
             validatedPath = Paths.get(decodedPath).normalize();
             if (validatedPath.getNameCount() < MIN_COUNT) {
@@ -112,14 +114,28 @@ public class FileInterceptor implements HandlerInterceptor {
                 return false;
             }
         }
+        Path relativePath = validatedPath.subpath(MIN_COUNT - 1, validatedPath.getNameCount());
+        String operation = request.getParameter(OPERATION);
+        boolean original = operation == null || operation.isBlank() || PREVIEW.equals(operation) || DOWNLOAD.equals(operation);
+        String ossPath = null;
+        boolean upload = "api".equals(validatedPath.getName(0).toString()) && "file".equals(validatedPath.getName(1).toString());
+        if (upload || !original) {
+            try {
+                ossPath = upload && original ? UploadPaths.ossPath(relativePath) : null;
+                if (ossPath == null) {
+                    Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+                    Path local = UploadPaths.local(root, UploadPaths.relative(relativePath.toString()), false);
+                    request.setAttribute(LOCAL_FILE, local);
+                }
+            } catch (CommonException | IOException | IllegalArgumentException e) {
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                return false;
+            }
+        }
         FileDocument document = getFileDocument(validatedPath);
         String declaredType = document != null ? document.getContentType() : null;
         request.setAttribute(FileResponsePolicy.DECLARED_TYPE_ATTRIBUTE, declaredType);
-        String operation = request.getParameter(OPERATION);
-        Path path = Paths.get(request.getRequestURI());
-        if (operation == null || operation.isBlank() || PREVIEW.equals(operation) || DOWNLOAD.equals(operation)) {
-            Path relativePath = path.subpath(MIN_COUNT - 1, path.getNameCount());
-            String ossPath = CaffeineUtil.getOssPath(relativePath);
+        if (original) {
             if (CharSequenceUtil.isNotBlank(ossPath)) {
                 String filename = DOWNLOAD.equals(operation) ? validatedPath.getFileName().toString() : null;
                 webOssService.download(ossPath, relativePath, request, response, filename);
@@ -181,7 +197,7 @@ public class FileInterceptor implements HandlerInterceptor {
      */
     private boolean fileAuthError(HttpServletRequest request, HttpServletResponse response) {
         String path = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
-        request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, URLDecoder.decode(path, StandardCharsets.UTF_8));
+        request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, URLDecoder.decodeForPath(path, StandardCharsets.UTF_8));
         Path uriPath = (Path) request.getAttribute(VALIDATED_PATH);
         if (request.getAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE) instanceof FileDocument authorized) {
             FileDocument target = getFileDocument(uriPath);
@@ -299,6 +315,9 @@ public class FileInterceptor implements HandlerInterceptor {
     }
 
     private File getFileByRequest(HttpServletRequest request) {
+        if (request.getAttribute(LOCAL_FILE) instanceof Path local) {
+            return local.toFile();
+        }
         Path uriPath = (Path) request.getAttribute(VALIDATED_PATH);
         uriPath = uriPath.subpath(MIN_COUNT - 1, uriPath.getNameCount());
         return Paths.get(fileProperties.getRootDir(), uriPath.toString()).toFile();
