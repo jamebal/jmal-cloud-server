@@ -88,8 +88,8 @@ class UploadedFileResponseMvcTest {
 
     @ParameterizedTest
     @CsvSource({"document.HtMl,text/plain", "document.xhtml,application/xhtml+xml", "image.SvG,image/png",
-            "document.XML,application/octet-stream", "unknown.foo,application/unknown", "plain.txt,TeXT/HTmL; charset=UTF-8",
-            "image.png,Image/SvG+Xml; charset=UTF-8", "image.png,invalid"})
+            "document.XSL,application/xml", "document.XSLT,application/xslt+xml", "unknown.foo,application/unknown",
+            "plain.txt,TeXT/HTmL; charset=UTF-8", "image.png,Image/SvG+Xml; charset=UTF-8", "image.png,invalid"})
     void activeOrUnknownUploadIsAnOctetStreamAttachmentForGetHeadAndRange(String name, String declaration) throws Exception {
         fixture(name, declaration);
         protectedResponse(mvc.perform(get(BASE + name))).andExpect(status().isOk())
@@ -123,10 +123,12 @@ class UploadedFileResponseMvcTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"photo.PNG,image/png", "sound.mp3,audio/mpeg", "clip.mp4,video/mp4", "document.pdf,application/pdf",
-            "notes.txt,text/plain"})
-    void knownSafeUploadRemainsInlineAndSeekable(String name, String mime) throws Exception {
-        fixture(name, mime);
+    @CsvSource({"photo.PNG,image/png,image/png", "sound.mp3,audio/mpeg,audio/mpeg", "clip.mp4,video/mp4,video/mp4",
+            "document.pdf,application/pdf,application/pdf", "notes.txt,text/plain,text/plain",
+            "document.XML,application/xml; charset=UTF-8,text/plain", "script.js,application/javascript,text/plain",
+            ".env,text/plan;charset=utf-8,text/plain"})
+    void knownSafeUploadRemainsInlineAndSeekable(String name, String declaration, String mime) throws Exception {
+        fixture(name, declaration);
         protectedResponse(mvc.perform(get(BASE + name))).andExpect(status().isOk())
                 .andExpect(content().contentType(mime)).andExpect(header().doesNotExist(HttpHeaders.CONTENT_DISPOSITION));
         protectedResponse(mvc.perform(get(BASE + name).header(HttpHeaders.RANGE, "bytes=2-4")))
@@ -174,27 +176,33 @@ class UploadedFileResponseMvcTest {
                 .andExpect(result -> assertDownload("actual.SVG", result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
     }
 
-    @Test
-    void publicViewControllersForwardToTheProtectedHandler() throws Exception {
-        FileDocument file = fixture("actual.XML", "application/xml");
+    @ParameterizedTest
+    @CsvSource({"actual.XSL,application/octet-stream", "actual.XML,text/plain"})
+    void publicViewControllersForwardToTheProtectedHandler(String name, String mime) throws Exception {
+        FileDocument file = fixture(name, "application/xml");
+        String target = BASE + name;
         ShareAccess access = new ShareAccess(new ShareDO(), file);
         when(shares.authorizeShare("test-token", "share-id")).thenReturn(access);
         when(shares.requireSharedFile(access, "file-id")).thenReturn(file);
-        when(files.viewFile("file-id", "file-id", "test-token", "preview")).thenReturn("forward:" + BASE + "actual.XML");
-        when(files.publicViewFile("test-path", "owner-id")).thenReturn("forward:" + BASE + "actual.XML");
+        when(files.viewFile("file-id", "file-id", "test-token", "preview")).thenReturn("forward:" + target);
+        when(files.publicViewFile("test-path", "owner-id")).thenReturn("forward:" + target);
         var share = mvc.perform(get("/api/public/s/preview/alias.png").param("fileId", "file-id")
                         .param("shareId", "share-id").param("shareToken", "test-token"))
-                .andExpect(forwardedUrl(BASE + "actual.XML")).andReturn();
+                .andExpect(forwardedUrl(target)).andReturn();
         var relative = mvc.perform(get("/api/public/view").param("relativePath", "test-path").param("userId", "owner-id"))
-                .andExpect(forwardedUrl(BASE + "actual.XML")).andReturn();
+                .andExpect(forwardedUrl(target)).andReturn();
         for (var view : new MvcResult[]{share, relative}) {
-            protectedResponse(mvc.perform(get(view.getResponse().getForwardedUrl()).with(req -> {
+            var response = protectedResponse(mvc.perform(get(view.getResponse().getForwardedUrl()).with(req -> {
                 req.setDispatcherType(DispatcherType.FORWARD);
                 req.setAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE,
                         view.getRequest().getAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE));
                 return req;
-            }))).andExpect(status().isOk()).andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
-                    .andExpect(result -> assertDownload("actual.XML", result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
+            }))).andExpect(status().isOk()).andExpect(content().contentType(mime)).andExpect(content().string(FIXTURE));
+            if (MediaType.TEXT_PLAIN_VALUE.equals(mime)) {
+                response.andExpect(header().doesNotExist(HttpHeaders.CONTENT_DISPOSITION));
+            } else {
+                response.andExpect(result -> assertDownload(name, result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
+            }
         }
     }
 
@@ -241,11 +249,11 @@ class UploadedFileResponseMvcTest {
         fixture("upload.svg", "image/svg+xml");
         mvc.perform(get("/api/files/test-owner/upload.svg")).andExpect(status().isNotFound());
         Path legacy = Files.createDirectories(tempDir.resolve("frontend/api/files/test-owner"));
-        Files.writeString(legacy.resolve("asset.xml"), FIXTURE);
-        fixture("asset.xml", "application/xml");
-        protectedResponse(mvc.perform(get("/api/files/test-owner/asset.xml"))).andExpect(status().isOk())
+        Files.writeString(legacy.resolve("asset.xsl"), FIXTURE);
+        fixture("asset.xsl", "application/xml");
+        protectedResponse(mvc.perform(get("/api/files/test-owner/asset.xsl"))).andExpect(status().isOk())
                 .andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
-                .andExpect(result -> assertDownload("asset.xml", result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
+                .andExpect(result -> assertDownload("asset.xsl", result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
     }
 
     private FileDocument fixture(String name, String type) throws Exception {

@@ -42,7 +42,9 @@ class WebOssFileResponseTest {
 
     @ParameterizedTest
     @CsvSource({"source.svg,alias.png,image/png", "source.png,alias.png,IMAGE/SVG+XML; charset=UTF-8",
-            "source.XhTmL,alias.jpg,image/jpeg", "same.txt,same.txt,TEXT/HTML; charset=UTF-8"})
+            "source.XhTmL,alias.jpg,image/jpeg", "same.txt,same.txt,TEXT/HTML; charset=UTF-8",
+            "source.xml,alias.txt,application/xml", "clip.ts,clip.ts,video/mp2t",
+            "profile.mobileconfig,profile.mobileconfig,application/pkcs7-mime"})
     void objectKeyAndDeclarationsAreCheckedEvenWhenProxyPreferenceIsOff(String storedKey, String requestedKey, String metadata) throws Exception {
         when(storage.getProxyEnabled()).thenReturn(false);
         when(storage.getAbstractOssObject(requestedKey)).thenAnswer(i -> object(storedKey, metadata, "fixture"));
@@ -65,6 +67,21 @@ class WebOssFileResponseTest {
         verify(storage, times(1)).headObject(requestedKey);
         verify(storage, never()).presignBrowserAttachment(anyString(), anyString());
         verify(storage, never()).getPresignedObjectUrl(anyString(), anyInt(), anyBoolean());
+    }
+
+    @Test
+    void xmlObjectIsServedAsProtectedPlainText() throws Exception {
+        String xml = "<?xml version=\"1.0\"?><example>ok</example>";
+        when(storage.getAbstractOssObject("report.XML"))
+                .thenAnswer(i -> object("report.XML", "Application/XML; charset=UTF-8", xml));
+        try (var config = mockStatic(OssConfigService.class)) {
+            config.when(() -> OssConfigService.getOssStorageService(MOUNT)).thenReturn(storage);
+            var response = download("report.XML", "GET", null, null);
+            assertProtected(response, 200, MediaType.TEXT_PLAIN_VALUE);
+            assertEquals(xml, response.getContentAsString());
+            assertNull(response.getHeader(HttpHeaders.CONTENT_DISPOSITION));
+            assertNull(response.getHeader(HttpHeaders.LOCATION));
+        }
     }
 
     @Test
