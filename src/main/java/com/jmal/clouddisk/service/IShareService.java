@@ -3,6 +3,7 @@ package com.jmal.clouddisk.service;
 import com.jmal.clouddisk.model.ShareDO;
 import com.jmal.clouddisk.model.SharerDTO;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
+import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.util.ResponseResult;
 
@@ -25,13 +26,13 @@ public interface IShareService {
 
     /**
      * 访问分享链接
-     * @param shareDO ShareDO
+     * @param access 已授权的分享
      * @param pageIndex pageIndex
      * @param pageSize pageSize
      * @param showFolderSize 是否显示文件夹大小
      * @return 文件列表
      */
-    ResponseResult<Object> accessShare(ShareDO shareDO, Integer pageIndex, Integer pageSize, Boolean showFolderSize);
+    ResponseResult<Object> accessShare(ShareAccess access, Integer pageIndex, Integer pageSize, Boolean showFolderSize);
 
     /**
      * 获取分享信息
@@ -49,14 +50,14 @@ public interface IShareService {
 
     /**
      * 打开目录
-     * @param share ShareDO
+     * @param access 已授权的分享
      * @param fileId fileId
      * @param pageIndex pageIndex
      * @param pageSize pageSize
      * @param showFolderSize 是否显示文件夹大小
      * @return ResponseResult
      */
-    ResponseResult<Object> accessShareOpenDir(ShareDO share, String fileId, Integer pageIndex, Integer pageSize, Boolean showFolderSize);
+    ResponseResult<Object> accessShareOpenDir(ShareAccess access, String fileId, Integer pageIndex, Integer pageSize, Boolean showFolderSize);
 
     /**
      * 分享列表
@@ -113,11 +114,15 @@ public interface IShareService {
 
     void validShare(String shareToken, String shareId);
 
+    ShareAccess authorizeShare(String shareToken, String shareId);
+
+    FileDocument requireSharedFile(ShareAccess access, String fileId);
+
     /**
      * 挂载文件
      * @param upload UploadApiParamDTO
      */
-    void mountFile(UploadApiParamDTO upload);
+    void mountFile(UploadApiParamDTO upload, String shareToken);
 
     /**
      * 生成分享token
@@ -129,19 +134,17 @@ public interface IShareService {
     /**
      * 获取挂载文件信息
      * @param fileId fileId
-     * @param fileUserId fileUserId
      * @return ResponseResult
      */
-    Map<String, String> getMountFileInfo(String fileId, String fileUserId);
+    Map<String, String> getMountFileInfo(String fileId);
 
     /**
      * 获取挂载文件夹id
      * @param path 需要查询的路径
-     * @param fileUsername 文件拥有者
      * @param otherFileId 其他文件id(用于查询基础分享文件夹)
      * @return 文件夹id
      */
-    String getMountFolderId(String path, String fileUsername, String otherFileId);
+    String getMountFolderId(String path, String otherFileId);
 
     /**
      * 判断是否是挂载文件

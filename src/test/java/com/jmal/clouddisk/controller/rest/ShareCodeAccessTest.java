@@ -1,13 +1,16 @@
 package com.jmal.clouddisk.controller.rest;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.jmal.clouddisk.dao.IFileDAO;
 import com.jmal.clouddisk.dao.IShareDAO;
 import com.jmal.clouddisk.dao.IWebsiteSettingDAO;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.ShareDO;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
+import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
+import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.CommonUserService;
 import com.jmal.clouddisk.service.impl.ShareServiceImpl;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
@@ -27,9 +30,11 @@ class ShareCodeAccessTest {
     private final IShareDAO dao = mock(IShareDAO.class);
     private final CommonUserService users = mock(CommonUserService.class);
     private final UserLoginHolder login = mock(UserLoginHolder.class);
-    private final ShareServiceImpl service = new ShareServiceImpl(null, dao, null, null,
+    private final IFileDAO files = mock(IFileDAO.class);
+    private final CommonFileService commonFiles = mock(CommonFileService.class);
+    private final ShareServiceImpl service = new ShareServiceImpl(null, dao, files, commonFiles,
             mock(IWebsiteSettingDAO.class), users, null, login, null);
-    private final ShareController controller = new ShareController(service, null, null, null, null, null, login);
+    private final ShareController controller = new ShareController(service, null, null, null, null, login);
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     private ShareDO share;
 
@@ -77,6 +82,26 @@ class ShareCodeAccessTest {
         assertEquals(share.getId(), controller.getSharer("test-link").getData().getShareId());
         assertNull(controller.validShareCode(Map.of("shareId", share.getId(), "shareCode", "wrong")).getData());
         Object token = controller.validShareCode(Map.of("shareId", share.getId(), "shareCode", "abcd")).getData();
+        assertNotNull(token);
+        assertDoesNotThrow(() -> service.validShare(token.toString(), share.getId()));
+    }
+
+    @Test
+    void ownerCanIssueTokenButAMountAloneDoesNotGrantIssuance() {
+        FileDocument shared = new FileDocument();
+        shared.setUserId("owner");
+        shared.setShareId(share.getId());
+        when(commonFiles.getById(share.getFileId())).thenReturn(shared);
+        when(files.existsByUserIdAndMountFileId("other-user", share.getFileId())).thenReturn(true);
+
+        when(login.getUserId()).thenReturn("other-user");
+        var denied = controller.generateShareToken(share.getFileId());
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(), denied.getCode());
+        assertNull(denied.getData());
+        verifyNoInteractions(files);
+
+        when(login.getUserId()).thenReturn("owner");
+        Object token = controller.generateShareToken(share.getFileId()).getData();
         assertNotNull(token);
         assertDoesNotThrow(() -> service.validShare(token.toString(), share.getId()));
     }

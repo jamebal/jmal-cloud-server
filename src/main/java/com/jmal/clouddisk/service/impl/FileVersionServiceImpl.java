@@ -25,6 +25,7 @@ import com.jmal.clouddisk.oss.OssConfigService;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileVersionService;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileNameUtils;
 import com.jmal.clouddisk.util.MyFileUtils;
@@ -43,8 +44,6 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -54,7 +53,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -426,11 +424,8 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
         Pair<InputStream, String> pair = getInputStream(fileHistoryDTO);
         InputStream inputStream = pair.getLeft();
         try {
-            HttpHeaders headers = new HttpHeaders();
-            headers.add(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + URLEncoder.encode(fileHistoryDTO.getFilename(), StandardCharsets.UTF_8) + "\"");
             return ResponseEntity.ok()
-                    .headers(headers)
-                    .contentType(MediaType.parseMediaType("application/octet-stream"))
+                    .headers(FileResponsePolicy.attachment(fileHistoryDTO.getFilename()).headers())
                     .body(new InputStreamResource(inputStream));
         } catch (Exception e) {
             log.error(e.getMessage(), e);
@@ -451,11 +446,8 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
         }
         try {
             InputStream inputStream = abstractOssObject.getInputStream();
-            HttpHeaders headers = new HttpHeaders();
-            headers.add(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + URLEncoder.encode(abstractOssObject.getFileInfo().getName(), StandardCharsets.UTF_8) + "\"");
             return ResponseEntity.ok()
-                    .headers(headers)
-                    .contentType(MediaType.parseMediaType("application/octet-stream"))
+                    .headers(FileResponsePolicy.attachment(abstractOssObject.getFileInfo().getName()).headers())
                     .body(new InputStreamResource(inputStream));
         } catch (Exception e) {
             log.error(e.getMessage(), e);

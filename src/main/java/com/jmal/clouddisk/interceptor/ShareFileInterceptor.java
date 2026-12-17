@@ -2,11 +2,11 @@ package com.jmal.clouddisk.interceptor;
 
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
-import com.jmal.clouddisk.model.ShareDO;
+import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IShareService;
-import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.util.ShortSignedIdUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -28,9 +28,8 @@ public class ShareFileInterceptor implements HandlerInterceptor {
 
     private final IShareService shareService;
     private final PreFileInterceptor preFileInterceptor;
-    private final UserLoginHolder userLoginHolder;
-
     public static final String SHARE_FILE_PREFIX = "/api/share-file/";
+    public static final String AUTHORIZED_SHARE_FILE = ShareFileInterceptor.class.getName() + ".authorizedFile";
 
     @Override
     public boolean preHandle(@NotNull HttpServletRequest request,
@@ -55,8 +54,7 @@ public class ShareFileInterceptor implements HandlerInterceptor {
             return false;
         }
 
-        log.debug("Parsed - fileId: {}, shareToken: {}, filename: {}",
-                parsedPath.fileId, parsedPath.shareToken, parsedPath.filename);
+        log.debug("Parsed - fileId: {}, filename: {}", parsedPath.fileId, parsedPath.filename);
 
         FileDocument fileDocument = preFileInterceptor.getFileDocument(response, parsedPath.fileId);
         if (fileDocument == null) {
@@ -203,44 +201,28 @@ public class ShareFileInterceptor implements HandlerInterceptor {
         if (BooleanUtil.isTrue(fileDocument.getIsPublic())) {
             return false;
         }
-        if (System.currentTimeMillis() >= fileDocument.getExpiresAt()) {
-            // 过期了
+        Long expiresAt = fileDocument.getExpiresAt();
+        if (expiresAt != null && System.currentTimeMillis() >= expiresAt) {
             return true;
         }
-        if (fileDocument.getShareId() == null) {
-            // 未分享
+        if (CharSequenceUtil.isBlank(shareToken)) {
+            shareToken = requestShareToken(request);
+        }
+        try {
+            ShareAccess access = shareService.authorizeShare(shareToken, fileDocument.getShareId());
+            return (request == null && BooleanUtil.isTrue(access.share().getIsPrivacy()))
+                    || !ShareAccess.contains(access.root(), fileDocument);
+        } catch (CommonException e) {
             return true;
         }
-        ShareDO shareDO = shareService.getShare(fileDocument.getShareId());
-        if (shareDO == null) {
-            // 分享不存在
-            return true;
-        }
-        if (!BooleanUtil.isTrue(shareDO.getIsPrivacy())) {
-            return false;
-        }
+    }
+
+    public static String requestShareToken(HttpServletRequest request) {
         if (request == null) {
-            // 未登录
-            return true;
+            return null;
         }
-        if (CharSequenceUtil.isBlank(shareToken)) {
-            // 判断是否为挂载文件
-            String userId = userLoginHolder.getUserId();
-            if (CharSequenceUtil.isNotBlank(userId)) {
-                return !shareService.existsMountFile(shareDO.getFileId(), userId);
-            }
-            // 从 header 或 parameter 中获取 shareToken
-            shareToken = request.getHeader(Constants.SHARE_TOKEN);
-            if (CharSequenceUtil.isBlank(shareToken)) {
-                shareToken = request.getParameter(Constants.SHARE_TOKEN);
-            }
-        }
-        if (CharSequenceUtil.isBlank(shareToken)) {
-            // 未携带share-token
-            return true;
-        }
-        shareService.validShare(shareToken, shareDO.getId());
-        return false;
+        String token = request.getHeader(Constants.SHARE_TOKEN);
+        return CharSequenceUtil.isBlank(token) ? request.getParameter(Constants.SHARE_TOKEN) : token;
     }
 
     /**

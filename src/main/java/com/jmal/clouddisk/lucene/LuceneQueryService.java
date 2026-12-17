@@ -38,6 +38,8 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Function;
 
 import static com.jmal.clouddisk.lucene.LuceneService.FIELD_TAG_NAME_FUZZY;
 
@@ -172,6 +174,57 @@ public class LuceneQueryService {
             }
         }
         return Page.empty();
+    }
+
+    /** Applies current metadata authorization before an index match contributes to the count or page. */
+    public Page<String> findAuthorized(Query query, SearchDTO searchDTO, Function<List<String>, Set<String>> authorize) {
+        int pageNum = searchDTO.getPage() == null ? 1 : searchDTO.getPage();
+        int pageSize = searchDTO.getPageSize() == null ? 20 : searchDTO.getPageSize();
+        Pageable pageable = Pageable.ofSize(pageSize).withPage(pageNum - 1);
+        Sort sort = getSort(searchDTO);
+        int batchSize = 256;
+        long authorizedCount = 0;
+        List<String> pageIds = new ArrayList<>();
+        IndexSearcher indexSearcher = null;
+        try {
+            searcherManager.maybeRefresh();
+            indexSearcher = searcherManager.acquire();
+            ScoreDoc after = null;
+            while (true) {
+                TopDocs batch = indexSearcher.searchAfter(after, query, batchSize, sort);
+                if (batch.scoreDocs.length == 0) {
+                    break;
+                }
+                List<String> ids = getFileIds(indexSearcher, batch);
+                if (!ids.isEmpty()) {
+                    Set<String> allowed = authorize.apply(ids);
+                    for (String id : ids) {
+                        if (allowed.contains(id)) {
+                            if (authorizedCount >= pageable.getOffset() && pageIds.size() < pageSize) {
+                                pageIds.add(id);
+                            }
+                            authorizedCount++;
+                        }
+                    }
+                }
+                if (batch.scoreDocs.length < batchSize) {
+                    break;
+                }
+                after = batch.scoreDocs[batch.scoreDocs.length - 1];
+            }
+            return new PageImpl<>(pageIds, pageable, authorizedCount);
+        } catch (IOException e) {
+            log.error("查询失败, query: {}", query, e);
+        } finally {
+            if (indexSearcher != null) {
+                try {
+                    searcherManager.release(indexSearcher);
+                } catch (IOException e) {
+                    log.error("释放搜索器失败", e);
+                }
+            }
+        }
+        return Page.empty(pageable);
     }
 
     public List<String> find(Query query) {

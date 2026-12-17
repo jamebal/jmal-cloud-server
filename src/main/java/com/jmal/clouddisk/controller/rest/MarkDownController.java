@@ -1,8 +1,10 @@
 package com.jmal.clouddisk.controller.rest;
 
 import cn.hutool.core.text.CharSequenceUtil;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.jmal.clouddisk.annotation.LogOperatingFun;
 import com.jmal.clouddisk.annotation.Permission;
+import com.jmal.clouddisk.config.Reflective;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
@@ -18,7 +20,8 @@ import com.jmal.clouddisk.service.IMarkdownService;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
-import com.jmal.clouddisk.util.CaffeineUtil;
+import com.jmal.clouddisk.util.FileNameUtils;
+import com.jmal.clouddisk.util.UploadPaths;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import io.swagger.v3.oas.annotations.Operation;
@@ -35,7 +38,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.Arrays;
 
 /**
@@ -107,7 +109,7 @@ public class MarkDownController {
         upload.setOperationPermissionList(null);
         if (!CharSequenceUtil.isBlank(upload.getMountFileId())) {
             FileDocument fileDocument = commonFileService.getById(upload.getMountFileId());
-            if (fileDocument == null) {
+            if (fileDocument == null || Boolean.TRUE.equals(fileDocument.getIsFolder()) || fileDocument.getMountFileId() != null) {
                 throw new CommonException(ExceptionType.FILE_NOT_FIND);
             }
             if (!fileDocument.getUserId().equals(userLoginHolder.getUserId())
@@ -116,13 +118,21 @@ public class MarkDownController {
             }
             upload.setUserId(fileDocument.getUserId());
             upload.setUsername(userService.getUserNameById(fileDocument.getUserId()));
-            upload.setRelativePath(fileDocument.getPath() + fileDocument.getName());
+            Path relative = UploadPaths.directory(fileDocument.getPath()).resolve(UploadPaths.segment(fileDocument.getName()));
+            if (!relative.toString().equals(FileNameUtils.safeDecode(relative.toString()))) {
+                throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+            }
+            upload.setRelativePath(relative.toString());
             upload.setOperationPermissionList(fileDocument.getOperationPermissionList());
         }
         commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(), OperationPermission.PUT);
         upload.setUserId(userService.getUserIdByUserName(upload.getUsername()));
-        Path prePth = Paths.get(upload.getUsername(), upload.getRelativePath());
-        String ossPath = CaffeineUtil.getOssPath(prePth);
+        Path relative = UploadPaths.directory(upload.getRelativePath());
+        if (relative.toString().isEmpty()) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+        }
+        Path prePth = UploadPaths.userPath(upload.getUsername(), relative);
+        String ossPath = UploadPaths.ossPath(prePth);
         if (ossPath != null) {
             webOssService.putObjectText(ossPath, prePth, upload.getContentText());
             return ResultUtil.success();
@@ -144,22 +154,13 @@ public class MarkDownController {
     @PostMapping("/upload-markdown-link-image")
     @Permission("cloud:file:upload")
     @LogOperatingFun
-    public ResponseResult<Object> uploadMarkdownLinkImage(HttpServletRequest request,
-            @RequestBody UploadImageDTO uploadImageDTO) {
-        String userId = uploadImageDTO.getUserId();
-        String username = uploadImageDTO.getUsername();
-        if (CharSequenceUtil.isBlank(userId)) {
-            userId = request.getHeader("userId");
-            uploadImageDTO.setUserId(userId);
-        }
-        if (CharSequenceUtil.isBlank(username)) {
-            username = request.getHeader("username");
-            uploadImageDTO.setUsername(username);
-        }
-        if (CharSequenceUtil.isBlank(userId) || CharSequenceUtil.isBlank(username)) {
-            return ResultUtil.warning("请求头里或参数里必须含有userId和username");
-        }
-        return markdownService.uploadMarkdownLinkImage(uploadImageDTO);
+    public ResponseResult<Object> uploadMarkdownLinkImage(@RequestBody MarkdownLinkImageRequest body) {
+        UploadImageDTO upload = new UploadImageDTO();
+        upload.setUrl(body.url());
+        return markdownService.uploadMarkdownLinkImage(upload);
     }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record MarkdownLinkImageRequest(String url) implements Reflective {}
 
 }

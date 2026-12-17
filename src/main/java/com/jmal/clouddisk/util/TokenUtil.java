@@ -1,6 +1,7 @@
 package com.jmal.clouddisk.util;
 
 
+import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.jwt.JWTUtil;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTCreator;
@@ -21,6 +22,10 @@ import java.util.Map;
  */
 public class TokenUtil {
 
+    public static final String SCOPE_CLAIM = "scope";
+    public static final String SCOPE_SESSION = "session";
+    public static final String SCOPE_REFRESH = "refresh";
+
     /**
      * 生成token
      *
@@ -30,12 +35,15 @@ public class TokenUtil {
      * @return token
      */
     public static String createToken(String key, String password, LocalDateTime localDataTime) {
-        return generateToken(key, password, localDataTime);
+        return createToken(key, password, localDataTime, null);
     }
 
-    private static String generateToken(String key, String password, LocalDateTime localDataTime) {
+    public static String createToken(String key, String password, LocalDateTime localDataTime, String scope) {
         JWTCreator.Builder builder = JWT.create();
         builder.withClaim("username", key);
+        if (CharSequenceUtil.isNotBlank(scope)) {
+            builder.withClaim(SCOPE_CLAIM, scope);
+        }
         if (localDataTime != null) {
             builder.withExpiresAt(Date.from(localDataTime.atZone(ZoneId.systemDefault()).toInstant()));
         }
@@ -54,16 +62,23 @@ public class TokenUtil {
     }
 
     public static String getTokenKey(String token, String password) {
-        // 获取username
+        return getTokenKey(token, password, SCOPE_SESSION);
+    }
+
+    public static String getTokenKey(String token, String password, String expectedScope) {
         Map<String, Claim> claims = verifyToken(token, password);
-        if (claims.isEmpty()) {
-            return null;
-        }
         Claim userNameClaim = claims.get("username");
-        if (null == userNameClaim || userNameClaim.asString() == null || "".equals(userNameClaim.asString())) {
+        String username = userNameClaim == null ? null : userNameClaim.asString();
+        if (CharSequenceUtil.isBlank(username)) {
             return null;
         }
-        return userNameClaim.asString();
+        if (claims.containsKey(SCOPE_CLAIM)) {
+            String actualScope = claims.get(SCOPE_CLAIM).asString();
+            return CharSequenceUtil.isNotBlank(expectedScope) && expectedScope.equals(actualScope) ? username : null;
+        }
+        // 兼容升级前签发的会话令牌和刷新令牌。
+        return expectedScope == null || SCOPE_SESSION.equals(expectedScope) || SCOPE_REFRESH.equals(expectedScope)
+                ? username : null;
     }
 
     private static Map<String, Claim> verifyToken(String token, String password) {

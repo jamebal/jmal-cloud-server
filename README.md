@@ -3,6 +3,7 @@
 ## 附加文档
 
 - [STUN 通道地址与 gost 3.x 动态节点](docs/stun-channel.md)
+- [OSS 浏览器下载与代理配置](docs/oss-browser-downloads.md)
 
 ## jmalcloud CLI
 

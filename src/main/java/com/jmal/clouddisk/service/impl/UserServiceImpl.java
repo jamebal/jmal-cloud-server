@@ -34,7 +34,6 @@ import com.jmal.clouddisk.util.PasswordHash;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import com.jmal.clouddisk.util.SystemUtil;
-import com.jmal.clouddisk.util.TimeUntils;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import lombok.RequiredArgsConstructor;
@@ -48,7 +47,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.nio.file.Paths;
 import java.time.Instant;
-import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -62,6 +61,14 @@ import java.util.List;
 public class UserServiceImpl implements IUserService {
 
     public static final String COLLECTION_NAME = "user";
+
+    private static final int MFA_ENABLE_LOCK_COUNT = 64;
+
+    private final Object[] mfaEnableLocks = new Object[MFA_ENABLE_LOCK_COUNT];
+
+    {
+        Arrays.setAll(mfaEnableLocks, index -> new Object());
+    }
 
     private final IUserDAO userDAO;
 
@@ -90,6 +97,8 @@ public class UserServiceImpl implements IUserService {
     private final FileMonitor fileMonitor;
 
     private final TextEncryptor textEncryptor;
+
+    private final OldPasswordAttemptLimiter oldPasswordAttemptLimiter;
 
     @Override
     public synchronized ConsumerDO add(ConsumerDTO consumerDTO) {
@@ -176,113 +185,92 @@ public class UserServiceImpl implements IUserService {
 
     @Override
     public ResponseResult<Object> update(ConsumerDTO user, MultipartFile blobAvatar) {
-
-        String name = user.getUsername();
-        MyQuery query = new MyQuery();
-        String userId = user.getId();
-        ConsumerDO consumerDO;
-        if (!CharSequenceUtil.isBlank(userId)) {
-            query.eq(CommonField.ID.getLogical(), userId);
-            consumerDO = getUserInfoById(userId);
+        ConsumerDO actor = requireMutationActor();
+        boolean admin = roleService.isAdministrator(actor);
+        String requestedId = user.getId();
+        String requestedName = user.getUsername();
+        ConsumerDO target;
+        if (!CharSequenceUtil.isBlank(requestedId)) {
+            if (!admin && !actor.getId().equals(requestedId)) {
+                return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
+            }
+            target = actor.getId().equals(requestedId) ? actor : userDAO.findById(requestedId);
+        } else if (!CharSequenceUtil.isBlank(requestedName)) {
+            if (!admin && !requestedName.equals(actor.getUsername())) {
+                return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
+            }
+            target = requestedName.equals(actor.getUsername()) ? actor : userDAO.findByUsername(requestedName);
         } else {
-            if (!CharSequenceUtil.isBlank(name)) {
-                checkUsername(name);
-                query.eq(USERNAME, name);
-                consumerDO = getUserInfoByUsername(name);
-            } else {
-                return ResultUtil.success();
+            return ResultUtil.error(ExceptionType.MISSING_PARAMETERS);
+        }
+        if (target == null) {
+            return ResultUtil.error(ExceptionType.USER_NOT_FIND);
+        }
+
+        MyUpdate update = new MyUpdate();
+        if (!CharSequenceUtil.isBlank(user.getShowName())) {
+            update.set(UserField.SHOW_NAME.getLogical(), user.getShowName());
+        }
+        if (!CharSequenceUtil.isBlank(user.getSlogan())) {
+            update.set("slogan", user.getSlogan());
+        }
+        if (user.getIntroduction() != null) {
+            update.set("introduction", CharSequenceUtil.isBlank(user.getIntroduction()) ? "" : user.getIntroduction());
+        }
+        if (user.getWebpDisabled() != null) {
+            update.set(UserField.WEBP_DISABLED.getLogical(), user.getWebpDisabled());
+        }
+
+        // Older profile forms send the whole user view. Never copy admin or credential fields from it for self-service.
+        boolean membershipChanged = admin && (user.getRoles() != null || user.getGroups() != null);
+        if (admin) {
+            if (user.getQuota() != null) {
+                update.set("quota", user.getQuota());
+            }
+            if (user.getRoles() != null) {
+                update.set(RoleService.ROLES, user.getRoles());
+            }
+            if (user.getGroups() != null) {
+                update.set("groups", user.getGroups());
             }
         }
-        if (consumerDO == null) {
-            consumerDO = new ConsumerDO();
-        }
-        MyUpdate update = new MyUpdate();
-        String showName = user.getShowName();
-        if (!CharSequenceUtil.isBlank(showName)) {
-            update.set(UserField.SHOW_NAME.getLogical(), showName);
-            consumerDO.setShowName(showName);
-        }
-        Integer quota = user.getQuota();
-        if (quota != null) {
-            update.set("quota", quota);
-            consumerDO.setQuota(quota);
-        }
-        String slogan = user.getSlogan();
-        if (!CharSequenceUtil.isBlank(slogan)) {
-            update.set("slogan", slogan);
-            consumerDO.setSlogan(slogan);
-        }
 
-        String introduction = user.getIntroduction();
-        if (!CharSequenceUtil.isBlank(introduction)) {
-            update.set("introduction", introduction);
-        } else {
-            update.set("introduction", "");
+        String avatar = updateAvatar(user.getAvatar(), blobAvatar, target, update);
+        if (update.getOperations().isEmpty()) {
+            return ResultUtil.success(avatar);
         }
-        consumerDO.setIntroduction(introduction);
-
-        Boolean webpDisabled = user.getWebpDisabled();
-        if (webpDisabled != null) {
-            update.set(UserField.WEBP_DISABLED.getLogical(), webpDisabled);
-            consumerDO.setWebpDisabled(webpDisabled);
+        if (!updateExistingConsumer(target.getId(), null, update)) {
+            return ResultUtil.error(ExceptionType.USER_NOT_FIND);
         }
-
-        String fileId = "";
-        if (!CharSequenceUtil.isBlank(user.getAvatar())) {
-            fileId = user.getAvatar();
-            update.set("avatar", fileId);
-            consumerDO.setAvatar(fileId);
-        }
-        if (user.getRoles() != null) {
-            update.set(RoleService.ROLES, user.getRoles());
-            consumerDO.setRoles(user.getRoles());
-        }
-        if (user.getGroups() != null) {
-            update.set("groups", user.getGroups());
-            consumerDO.setGroups(user.getGroups());
-        }
-        // 设置用户头像
-        fileId = setConsumerAvatar(blobAvatar, userId, consumerDO, update, fileId);
-        Instant now = Instant.now();
-        update.set(UserField.UPDATED_TIME.getLogical(), now);
-        consumerDO.setUpdatedTime(now);
-        updateConsumer(userId, query, update);
-        if (user.getRoles() != null || user.getGroups() != null) {
-            // 修改用户角色后更新相关角色用户的权限缓存
-            ConsumerDO finalConsumerDO = consumerDO;
-            Completable.fromAction(() -> {
-                        // 直接刷新该用户的权限缓存，比通过角色反查用户更直接
-                        // 如果只是修改了当前用户的配置，直接刷新该用户即可
-                        if (finalConsumerDO.getUsername() != null) {
-                            roleService.refreshUserAuthoritiesCache(finalConsumerDO.getUsername());
-                        }
-                    })
+        if (membershipChanged) {
+            Completable.fromAction(() -> roleService.refreshUserAuthoritiesCache(target.getUsername()))
                     .subscribeOn(Schedulers.io())
-                    .doOnError(e -> log.error(e.getMessage(), e))
+                    .doOnError(e -> log.error("Failed to refresh user permissions", e))
                     .onErrorComplete()
                     .subscribe();
         }
-        return ResultUtil.success(fileId);
+        return ResultUtil.success(avatar);
     }
 
-    private String setConsumerAvatar(MultipartFile blobAvatar, String userId, ConsumerDO consumerDO, MyUpdate update, String fileId) {
+    private String updateAvatar(String avatar, MultipartFile blobAvatar, ConsumerDO target, MyUpdate update) {
         if (blobAvatar != null) {
-            ConsumerDO consumer = userDAO.findById(userId);
-            if (consumer != null) {
-                UploadApiParamDTO upload = new UploadApiParamDTO();
-                upload.setUserId(userId);
-                upload.setUsername(consumer.getUsername());
-                upload.setFilename("avatar-" + System.currentTimeMillis());
-                upload.setFile(blobAvatar);
-                fileId = userFileService.uploadConsumerImage(upload);
-                update.set("avatar", fileId);
-                consumerDO.setAvatar(fileId);
-            }
-        } else {
-            // 设置头像文件为public
-            userFileService.setPublic(fileId);
+            UploadApiParamDTO upload = new UploadApiParamDTO();
+            upload.setUserId(target.getId());
+            upload.setUsername(target.getUsername());
+            upload.setFilename("avatar-" + System.currentTimeMillis());
+            upload.setFile(blobAvatar);
+            String fileId = userFileService.uploadConsumerImage(upload);
+            update.set("avatar", fileId);
+            return fileId;
         }
-        return fileId;
+        if (!CharSequenceUtil.isBlank(avatar)) {
+            if (!avatar.equals(target.getAvatar())) {
+                userFileService.setPublic(avatar);
+                update.set("avatar", avatar);
+            }
+            return avatar;
+        }
+        return "";
     }
 
     @Override
@@ -348,45 +336,112 @@ public class UserServiceImpl implements IUserService {
     }
 
     @Override
-    public ResponseResult<Object> updatePass(ConsumerDO consumer) {
-        String userId = consumer.getId();
-        String newPassword = consumer.getPassword();
-        if (!CharSequenceUtil.isBlank(userId) && !CharSequenceUtil.isBlank(newPassword)) {
-            ConsumerDO consumer1 = userDAO.findById(userId);
-            if (consumer1 != null) {
-                if (newPassword.equals(consumer1.getPassword())) {
-                    return ResultUtil.warning("新密码不能与旧密码相同!");
-                }
-                updatePwd(userId, newPassword);
-                return ResultUtil.successMsg("修改成功!");
-            }
+    public ResponseResult<Object> updatePass(String userId, String password, String oldPassword) {
+        ConsumerDO actor = requireMutationActor();
+        if (CharSequenceUtil.isBlank(userId)) {
+            return ResultUtil.error(ExceptionType.MISSING_PARAMETERS);
         }
-        return ResultUtil.warning("修改失败!");
+        if (!actor.getId().equals(userId)) {
+            return changeAnotherPassword(actor, userId, password, "修改成功!");
+        }
+        ResponseResult<Object> invalid = validateNewPassword(password);
+        if (invalid != null) {
+            return invalid;
+        }
+        String currentHash = actor.getPassword();
+        if (!oldPasswordAttemptLimiter.tryVerify(actor.getId(), () -> matchesPassword(oldPassword, currentHash))) {
+            return ResultUtil.warning("旧密码验证失败");
+        }
+        if (password.equals(oldPassword)) {
+            return ResultUtil.warning("新密码不能与旧密码相同!");
+        }
+        if (!writePassword(actor.getId(), currentHash, password)) {
+            return ResultUtil.warning("密码已变更或用户不存在，请重试");
+        }
+        return ResultUtil.successMsg("修改成功!");
     }
 
     @Override
-    public ResponseResult<Object> resetPass(ConsumerDO consumer) {
-        String userId = consumer.getId();
-        if (!CharSequenceUtil.isBlank(userId)) {
-            String originalPwd = "jmalcloud";
-            updatePwd(userId, originalPwd);
-            return ResultUtil.successMsg("重置密码成功!");
+    public ResponseResult<Object> resetPass(String userId, String password) {
+        ConsumerDO actor = requireMutationActor();
+        if (CharSequenceUtil.isBlank(userId)) {
+            return ResultUtil.error(ExceptionType.MISSING_PARAMETERS);
         }
-        return ResultUtil.error("重置失败!");
+        if (actor.getId().equals(userId)) {
+            return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
+        }
+        return changeAnotherPassword(actor, userId, password, "重置密码成功!");
     }
 
-    private void updatePwd(String userId, String originalPwd) {
-        if (originalPwd.length() < 8) {
-            throw new CommonException(ExceptionType.WARNING.getCode(), "密码长度不能少于8位");
+    private ResponseResult<Object> changeAnotherPassword(ConsumerDO actor, String userId, String password, String successMessage) {
+        if (!roleService.isAdministrator(actor)) {
+            return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
         }
-        MyQuery query = new MyQuery();
-        query.eq(CommonField.ID.getLogical(), userId);
-        MyUpdate update = new MyUpdate();
-        String password = PasswordHash.createHash(originalPwd);
-        LocalDateTime now = LocalDateTime.now(TimeUntils.ZONE_ID);
-        update.set("password", password);
-        update.set(UserField.UPDATED_TIME.getLogical(), now);
-        updateConsumer(userId, query, update);
+        ResponseResult<Object> invalid = validateNewPassword(password);
+        if (invalid != null) {
+            return invalid;
+        }
+        ConsumerDO target = userDAO.findById(userId);
+        if (target == null) {
+            return ResultUtil.error(ExceptionType.USER_NOT_FIND);
+        }
+        // Recheck the resolved ID: some databases match aliases (such as case variants) for the same account.
+        // A delegated administrator must also never take over the creator's account.
+        if (actor.getId().equals(target.getId()) || Boolean.TRUE.equals(target.getCreator())) {
+            return ResultUtil.error(ExceptionType.PERMISSION_DENIED);
+        }
+        if (matchesPassword(password, target.getPassword())) {
+            return ResultUtil.warning("新密码不能与旧密码相同!");
+        }
+        return writePassword(target.getId(), null, password)
+                ? ResultUtil.successMsg(successMessage) : ResultUtil.error(ExceptionType.USER_NOT_FIND);
+    }
+
+    private static ResponseResult<Object> validateNewPassword(String password) {
+        if (CharSequenceUtil.isBlank(password)) {
+            return ResultUtil.error(ExceptionType.MISSING_PARAMETERS);
+        }
+        if (password.length() < 8) {
+            return ResultUtil.warning("密码长度不能少于8位");
+        }
+        return null;
+    }
+
+    private static boolean matchesPassword(String password, String hash) {
+        if (CharSequenceUtil.isBlank(password) || CharSequenceUtil.isBlank(hash)) {
+            return false;
+        }
+        try {
+            return PasswordHash.validatePassword(password, hash);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {
+            // A missing/invalid stored credential cannot authenticate a self-service password change.
+            return false;
+        }
+    }
+
+    private ConsumerDO requireMutationActor() {
+        String userId = userLoginHolder.getUserId();
+        ConsumerDO actor = CharSequenceUtil.isBlank(userId) ? null : userDAO.findById(userId);
+        if (actor == null) {
+            throw new CommonException(ExceptionType.LOGIN_EXCEPTION);
+        }
+        return actor;
+    }
+
+    private boolean writePassword(String userId, String expectedHash, String newPassword) {
+        return updateExistingConsumer(userId, expectedHash, new MyUpdate().set("password", PasswordHash.createHash(newPassword)));
+    }
+
+    private boolean updateExistingConsumer(String userId, String expectedHash, MyUpdate update) {
+        update.set(UserField.UPDATED_TIME.getLogical(), Instant.now());
+        if (!userDAO.updateExisting(userId, expectedHash, update)) {
+            return false;
+        }
+        ConsumerDO updated = commonUserService.getUserInfoByIdNoCache(userId);
+        if (updated != null) {
+            CaffeineUtil.setConsumerByUsernameCache(updated.getUsername(), updated);
+        }
+        return true;
     }
 
     private void updateConsumer(String userId, MyQuery query, MyUpdate update) {
@@ -489,6 +544,21 @@ public class UserServiceImpl implements IUserService {
         update.set(UserField.MFA_SECRET.getLogical(), encryptedSecret);
         update.set(UserField.MFA_ENABLED.getLogical(), true);
         updateConsumer(userId, query, update);
+    }
+
+    @Override
+    public boolean enableMfaIfDisabled(String userId, String rawSecret) {
+        if (CharSequenceUtil.hasBlank(userId, rawSecret)) {
+            return false;
+        }
+        synchronized (mfaEnableLocks[Math.floorMod(userId.hashCode(), MFA_ENABLE_LOCK_COUNT)]) {
+            ConsumerDO consumerDO = commonUserService.getUserInfoByIdNoCache(userId);
+            if (consumerDO == null || BooleanUtil.isTrue(consumerDO.getMfaEnabled())) {
+                return false;
+            }
+            enableMfa(userId, rawSecret);
+            return true;
+        }
     }
 
     @Override

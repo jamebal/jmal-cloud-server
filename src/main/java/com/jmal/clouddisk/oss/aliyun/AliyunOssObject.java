@@ -56,6 +56,11 @@ public class AliyunOssObject extends AbstractOssObject {
     }
 
     @Override
+    public String getContentType() {
+        return ossObject.getObjectMetadata().getContentType();
+    }
+
+    @Override
     public long getContentLength() {
         return this.ossObject.getObjectMetadata().getContentLength();
     }

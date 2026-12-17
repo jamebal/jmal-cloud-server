@@ -56,6 +56,11 @@ public class TencentOssObject extends AbstractOssObject {
     }
 
     @Override
+    public String getContentType() {
+        return cosObject.getObjectMetadata().getContentType();
+    }
+
+    @Override
     public long getContentLength() {
         return this.cosObject.getObjectMetadata().getContentLength();
     }

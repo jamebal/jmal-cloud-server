@@ -116,7 +116,6 @@ public class SearchOptionHistoryDO extends AuditableEntity implements Reflective
     public SearchDTO toSearchDTO() {
         SearchDTO.SearchDTOBuilder builder = SearchDTO.builder();
         builder.id(id)
-                .userId(userId)
                 .keyword(keyword)
                 .type(type)
                 .currentDirectory(currentDirectory)

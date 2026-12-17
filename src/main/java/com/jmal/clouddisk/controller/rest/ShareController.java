@@ -6,19 +6,20 @@ import com.jmal.clouddisk.annotation.Permission;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
+import com.jmal.clouddisk.interceptor.ShareFileInterceptor;
 import com.jmal.clouddisk.model.LogOperation;
 import com.jmal.clouddisk.model.ShareDO;
 import com.jmal.clouddisk.model.SharerDTO;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
 import com.jmal.clouddisk.model.file.FileDocument;
-import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.IShareService;
-import com.jmal.clouddisk.service.IUserService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
@@ -55,8 +56,6 @@ public class ShareController {
 
     private final CommonFileService commonFileService;
 
-    private final IUserService userService;
-
     private final FileInterceptor fileInterceptor;
 
     private final WebOssService webOssService;
@@ -83,7 +82,7 @@ public class ShareController {
     @Permission("cloud:file:update")
     @LogOperatingFun
     public ResponseResult<Object> generateLink(@RequestBody ShareDO share) {
-        ResultUtil.checkParamIsNull(share.getFileId(), share.getUserId());
+        ResultUtil.checkParamIsNull(share.getFileId());
         return shareService.generateLink(share);
     }
 
@@ -142,8 +141,8 @@ public class ShareController {
     @Operation(summary = "挂载文件夹")
     @PutMapping("/share/mount-folder")
     @Permission("cloud:file:upload")
-    public ResponseResult<Object> mountFile(@RequestBody UploadApiParamDTO upload) {
-        shareService.mountFile(upload);
+    public ResponseResult<Object> mountFile(HttpServletRequest request, @RequestBody UploadApiParamDTO upload) {
+        shareService.mountFile(upload, ShareFileInterceptor.requestShareToken(request));
         return ResultUtil.success();
     }
 
@@ -161,9 +160,8 @@ public class ShareController {
     @GetMapping("/public/access-share")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> accessShare(HttpServletRequest request, @RequestParam String share, Integer pageIndex, Integer pageSize, Boolean showFolderSize) {
-        ShareDO shareDO = shareService.getShare(share);
-        shareService.validShare(request.getHeader(Constants.SHARE_TOKEN), shareDO);
-        return shareService.accessShare(shareDO, pageIndex, pageSize, showFolderSize);
+        ShareAccess access = authorizeShare(request, share);
+        return shareService.accessShare(access, pageIndex, pageSize, showFolderSize);
     }
 
     @Operation(summary = "获取分享者信息")
@@ -177,34 +175,34 @@ public class ShareController {
     @GetMapping("public/access-share/open")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> accessShareOpenDir(HttpServletRequest request, @RequestParam String share, @RequestParam String fileId, Integer pageIndex, Integer pageSize, Boolean showFolderSize) {
-        ShareDO shareDO = shareService.getShare(share);
-        shareService.validShare(request.getHeader(Constants.SHARE_TOKEN), shareDO);
-        return shareService.accessShareOpenDir(shareDO, fileId, pageIndex, pageSize, showFolderSize);
+        ShareAccess access = authorizeShare(request, share);
+        return shareService.accessShareOpenDir(access, fileId, pageIndex, pageSize, showFolderSize);
     }
 
     @Operation(summary = "打包下载")
     @GetMapping("/public/s/packageDownload")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public void publicPackageDownload(HttpServletRequest request, HttpServletResponse response, @RequestParam String shareId, @RequestParam String[] fileIds) {
-        shareService.validShare(request.getParameter(Constants.SHARE_TOKEN), shareId);
-        if (fileIds != null && fileIds.length > 0) {
-            List<String> fileIdList = Arrays.asList(fileIds);
-            fileService.publicPackageDownload(request, response, fileIdList);
-        } else {
-            throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(), ExceptionType.MISSING_PARAMETERS.getMsg());
+        if (fileIds == null || fileIds.length == 0) {
+            throw new CommonException(ExceptionType.MISSING_PARAMETERS);
         }
+        ShareAccess access = authorizeShare(request, shareId);
+        List<FileDocument> files = Arrays.stream(fileIds).distinct()
+                .map(fileId -> shareService.requireSharedFile(access, fileId)).toList();
+        fileService.publicPackageDownload(request, response, files);
     }
 
     @Operation(summary = "打包下载")
     @GetMapping("/public/s/packageDownload/{filename}")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public void publicPackageDownloadOne(HttpServletRequest request, HttpServletResponse response, @RequestParam String fileId, @PathVariable String filename) {
-        FileDocument fileDocument = commonFileService.getById(fileId);
-        if (fileInterceptor.isNotAllowAccess(fileDocument, request)) {
-            return;
+        String shareId = request.getParameter(Constants.SHARE_ID);
+        if (shareId == null && CharSequenceUtil.isNotBlank(fileId)) {
+            FileDocument file = commonFileService.getById(fileId);
+            shareId = file == null ? null : file.getShareId();
         }
-        List<String> fileIdList = Collections.singletonList(fileId);
-        fileService.publicPackageDownload(request, response, fileIdList);
+        FileDocument file = requireSharedFile(request, shareId, fileId);
+        fileService.publicPackageDownload(request, response, List.of(file));
     }
 
     @Operation(summary = "显示缩略图")
@@ -231,8 +229,11 @@ public class ShareController {
     @Operation(summary = "显示缩略图(媒体封面)")
     @GetMapping("/public/s/view/cover")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    public ResponseEntity<InputStreamResource> coverOfMedia(String id, String name) {
+    public ResponseEntity<InputStreamResource> coverOfMedia(String id, String name, HttpServletRequest request) {
         ResultUtil.checkParamIsNull(id, name);
+        if (fileInterceptor.isNotAllowAccess(commonFileService.getById(id), request)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         Optional<FileDocument> file = fileService.coverOfMedia(id, name);
         return file.map(fileService::getImageInputStreamResourceEntity).orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND).build());
     }
@@ -254,60 +255,58 @@ public class ShareController {
     @GetMapping("/public/s/preview/text")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> preview(HttpServletRequest request, @RequestParam String shareId, @RequestParam String fileId, Boolean content) {
-        validShare(request, shareId);
-        Path prePth = Paths.get(fileId);
+        FileDocument file = requireSharedFile(request, shareId, fileId);
+        Path prePth = Paths.get(file.getId());
         String ossPath = CaffeineUtil.getOssPath(prePth);
         if (ossPath != null) {
             return ResultUtil.success(webOssService.readToText(ossPath, prePth, content));
         }
-        return ResultUtil.success(fileService.getById(fileId, content));
+        return ResultUtil.success(fileService.getById(file.getId(), content));
     }
 
     @Operation(summary = "流式读取simText文件")
     @GetMapping("/public/s/preview/text/stream")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseEntity<StreamingResponseBody> previewTextStream(HttpServletRequest request, @RequestParam String shareId, @RequestParam String fileId) {
-        validShare(request, shareId);
-        Path prePth = Paths.get(fileId);
+        FileDocument file = requireSharedFile(request, shareId, fileId);
+        Path prePth = Paths.get(file.getId());
         String ossPath = CaffeineUtil.getOssPath(prePth);
         StreamingResponseBody responseBody;
         if (ossPath != null) {
             responseBody = webOssService.readToTextStream(ossPath, prePth);
         } else {
-            responseBody = fileService.getStreamById(fileId);
+            responseBody = fileService.getStreamById(file.getId());
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
-    private void validShare(HttpServletRequest request, String shareId) {
-        ShareDO shareDO = shareService.getShare(shareId);
-        shareService.validShare(request.getHeader(Constants.SHARE_TOKEN), shareDO);
-        ConsumerDO consumer = userService.userInfoById(shareDO.getUserId());
-        if (consumer == null) {
-            throw new CommonException(ExceptionType.WARNING.getCode(), SHARE_EXPIRED);
-        }
+    private ShareAccess authorizeShare(HttpServletRequest request, String shareId) {
+        return shareService.authorizeShare(ShareFileInterceptor.requestShareToken(request), shareId);
+    }
+
+    private FileDocument requireSharedFile(HttpServletRequest request, String shareId, String fileId) {
+        return shareService.requireSharedFile(authorizeShare(request, shareId), fileId);
     }
 
     @Operation(summary = "根据id获取分享的文件信息")
     @GetMapping("/public/file_info")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> getFileById(HttpServletRequest request, @RequestParam String fileId, @RequestParam String shareId) {
-        shareService.validShare(request.getHeader(Constants.SHARE_TOKEN), shareId);
-        return ResultUtil.success(commonFileService.getById(fileId));
+        return ResultUtil.success(requireSharedFile(request, shareId, fileId));
     }
 
     @Operation(summary = "挂用户获取分享文件信息")
     @GetMapping("/mount/file_info")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    public ResponseResult<Map<String, String>> getMountFileInfo(@RequestParam String fileId, @RequestParam String fileUserId) {
-        return ResultUtil.success(shareService.getMountFileInfo(fileId, fileUserId));
+    public ResponseResult<Map<String, String>> getMountFileInfo(@RequestParam String fileId) {
+        return ResultUtil.success(shareService.getMountFileInfo(fileId));
     }
 
     @Operation(summary = "挂用户获取目录Id")
     @GetMapping("/mount/folder/id")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    public ResponseResult<String> getMountFolderId(@RequestParam String otherFileId, @RequestParam String fileUsername, @RequestParam String path) {
-        return ResultUtil.success(shareService.getMountFolderId(path, fileUsername, otherFileId));
+    public ResponseResult<String> getMountFolderId(@RequestParam String otherFileId, @RequestParam String path) {
+        return ResultUtil.success(shareService.getMountFolderId(path, otherFileId));
     }
 
 }

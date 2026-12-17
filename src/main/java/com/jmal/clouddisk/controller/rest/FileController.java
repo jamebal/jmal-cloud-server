@@ -20,6 +20,7 @@ import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileNameUtils;
 import com.jmal.clouddisk.util.ResponseResult;
@@ -270,7 +271,7 @@ public class FileController {
         } else {
             responseBody = fileService.getStreamById(id);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "根据path读取simText文件")
@@ -302,7 +303,7 @@ public class FileController {
         } else {
             responseBody = fileService.previewTextByPathStream(FileNameUtils.decodeAndCheckPath(path), username);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "是否允许下载")
@@ -509,7 +510,7 @@ public class FileController {
             String to) throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.checkMoveOrCopy(upload, list, to);
+            return fileService.checkMoveOrCopy(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());
@@ -523,7 +524,7 @@ public class FileController {
             throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.move(upload, list, to);
+            return fileService.move(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());
@@ -537,7 +538,7 @@ public class FileController {
             throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.copy(upload, list, to);
+            return fileService.copy(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());

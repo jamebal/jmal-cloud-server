@@ -1,18 +1,23 @@
 package com.jmal.clouddisk.oss.web;
 
+import cn.hutool.core.net.URLDecoder;
+import cn.hutool.core.text.CharSequenceUtil;
 import com.jmal.clouddisk.annotation.LogOperatingFun;
 import com.jmal.clouddisk.annotation.Permission;
 import com.jmal.clouddisk.config.Reflective;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.LogOperation;
+import com.jmal.clouddisk.oss.BucketInfo;
 import com.jmal.clouddisk.oss.IOssService;
 import com.jmal.clouddisk.oss.OssConfigService;
 import com.jmal.clouddisk.oss.PartInfo;
 import com.jmal.clouddisk.oss.web.model.OssConfigDTO;
+import com.jmal.clouddisk.service.impl.UserLoginHolder;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
+import com.jmal.clouddisk.util.UrlEncodingChecker;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -28,8 +33,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -42,6 +49,8 @@ public class OssController {
     private final OssConfigService ossConfigService;
 
     public final WebOssService webOssService;
+
+    private final UserLoginHolder userLoginHolder;
 
     @Operation(summary = "获取支持的平台的列表")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
@@ -77,6 +86,7 @@ public class OssController {
 
     @Operation(summary = "获取上传预签名URL")
     @GetMapping("/presign/upload")
+    @Permission("cloud:file:upload")
     public ResponseResult<String> getUploadUrl(@RequestParam String objectName,
                                                @RequestParam(required = false) String contentType) {
         Result result = getResult(objectName);
@@ -86,6 +96,7 @@ public class OssController {
 
     @Operation(summary = "获取下载预签名URL")
     @GetMapping("/presign/download")
+    @Permission("cloud:file:download")
     public ResponseResult<String> getDownloadUrl(@RequestParam String objectName) {
         Result result = getResult(objectName);
         String url = result.ossService().getPresignedObjectUrl(result.realityObjectName, 3600, false);
@@ -94,6 +105,7 @@ public class OssController {
 
     @Operation(summary = "初始化分片上传")
     @PostMapping("/presign/upload/multipart/init")
+    @Permission("cloud:file:upload")
     public ResponseResult<String> initMultipartUpload(@RequestParam String objectName) {
         Result result = getResult(objectName);
         return ResultUtil.success(result.ossService().initiateMultipartUpload(result.realityObjectName));
@@ -101,6 +113,7 @@ public class OssController {
 
     @Operation(summary = "获取分片上传预签名URLs")
     @GetMapping("/presign/upload/multipart/presign-urls")
+    @Permission("cloud:file:upload")
     public ResponseResult<Map<Integer, String>> getMultipartPresignUrls(@RequestParam String objectName, @RequestParam String uploadId, @RequestParam int totalParts) {
         Result result = getResult(objectName);
         Map<Integer, String> urls = result.ossService().getPresignedUploadPartUrls(result.realityObjectName, uploadId, totalParts, 3600);
@@ -109,6 +122,7 @@ public class OssController {
 
     @Operation(summary = "完成分片上传")
     @PostMapping("/presign/upload/multipart/complete")
+    @Permission("cloud:file:upload")
     public ResponseResult<Object> completeMultipartUpload(@RequestBody CompleteMultipartUploadRequest completeMultipartUploadRequest) {
         Result result = getResult(completeMultipartUploadRequest.getObjectName());
         result.ossService().completeMultipartUploadWithParts(result.realityObjectName, completeMultipartUploadRequest.getUploadId(), completeMultipartUploadRequest.getParts(), completeMultipartUploadRequest.getFileTotalSize());
@@ -125,6 +139,7 @@ public class OssController {
 
     @Operation(summary = "取消分片上传")
     @PostMapping("/presign/upload/multipart/abort")
+    @Permission("cloud:file:upload")
     public ResponseResult<Object> abortMultipartUpload(@RequestParam String objectName, @RequestParam String uploadId) {
         Result result = getResult(objectName);
         result.ossService().abortMultipartUpload(result.realityObjectName, uploadId);
@@ -132,15 +147,63 @@ public class OssController {
     }
 
     @NotNull
-    private static Result getResult(String objectName) {
-        Path prePath = Paths.get(objectName);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath == null) {
+    private Result getResult(String objectName) {
+        String username = userLoginHolder.getUsername();
+        if (CharSequenceUtil.isBlank(username)) {
+            throw new CommonException(ExceptionType.LOGIN_EXCEPTION);
+        }
+        if (CharSequenceUtil.isBlank(objectName)) {
+            throw invalidObjectPath();
+        }
+
+        // 按同一组路径段校验挂载点并提取 key，不进行路径归一化或二次解码。
+        String[] segments = (objectName.startsWith("/") ? objectName.substring(1) : objectName).split("/", -1);
+        if (segments.length < 3) {
+            throw invalidObjectPath();
+        }
+        for (int i = 0; i < segments.length; i++) {
+            String segment = decodeObjectPathSegment(segments[i]);
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment) || segment.indexOf('/') >= 0
+                    || segment.indexOf('\\') >= 0 || segment.indexOf('\0') >= 0
+                    || UrlEncodingChecker.isUrlEncoded(segment)) {
+                throw invalidObjectPath();
+            }
+            segments[i] = segment;
+        }
+
+        String realityObjectName = String.join("/", Arrays.copyOfRange(segments, 2, segments.length));
+        if (CharSequenceUtil.isBlank(segments[1]) || CharSequenceUtil.isBlank(realityObjectName)) {
+            throw invalidObjectPath();
+        }
+        if (!username.equals(segments[0])) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        String ossPath = "/" + segments[0] + "/" + segments[1];
+        BucketInfo bucketInfo = CaffeineUtil.getOssDiameterPrefixCache(ossPath);
+        if (bucketInfo == null) {
             throw new CommonException(ExceptionType.WARNING.getCode(), "无法获取文件的OSS存储路径");
         }
-        IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        String realityObjectName = WebOssService.getObjectName(prePath, ossPath, false);
-        return new Result(ossService, realityObjectName);
+        if (!username.equals(bucketInfo.getUsername())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return new Result(OssConfigService.getOssStorageService(ossPath), realityObjectName);
+    }
+
+    private static String decodeObjectPathSegment(String segment) {
+        if (!UrlEncodingChecker.isUrlEncoded(segment)) {
+            return segment;
+        }
+        try {
+            // 保留字面量 '+'，也不允许无效 UTF-8 被替换成另一个合法 key。
+            byte[] decoded = URLDecoder.decode(segment.getBytes(StandardCharsets.UTF_8), false);
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(decoded)).toString();
+        } catch (CharacterCodingException e) {
+            throw invalidObjectPath();
+        }
+    }
+
+    private static CommonException invalidObjectPath() {
+        return new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "无效的OSS对象路径");
     }
 
     private record Result(IOssService ossService, String realityObjectName) implements Reflective {}
