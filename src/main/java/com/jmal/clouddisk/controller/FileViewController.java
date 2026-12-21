@@ -1,8 +1,11 @@
 package com.jmal.clouddisk.controller;
 
 import com.jmal.clouddisk.annotation.LogOperatingFun;
+import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.ShareFileInterceptor;
 import com.jmal.clouddisk.model.LogOperation;
+import com.jmal.clouddisk.model.OperationPermission;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.IShareService;
@@ -54,6 +57,9 @@ public class FileViewController {
 
     private String viewSharedFile(HttpServletRequest request, String token, String shareId, String fileId, String operation) {
         ShareAccess access = shareService.authorizeShare(token, shareId);
+        if ("download".equals(operation) && !access.allowsAny(OperationPermission.DOWNLOAD)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
         FileDocument file = shareService.requireSharedFile(access, fileId);
         request.setAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE, file);
         return fileService.viewFile(file.getId(), file.getId(), token, operation);

@@ -509,7 +509,7 @@ public class WebOssService {
     public void rename(String ossPath, String pathName, String newFileName, String operator) {
         boolean isFolder = pathName.endsWith("/");
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        String objectName = getObjectName(Paths.get(pathName), ossPath, false);
+        String objectName = getObjectName(Paths.get(pathName), ossPath, isFolder);
         Path newFilePath = Paths.get(Paths.get(pathName).getParent().toString(), newFileName);
         String destinationObjectName;
         if (!isFolder) {
@@ -615,7 +615,7 @@ public class WebOssService {
     public void delete(String ossPath, List<String> pathNameList) {
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         for (String pathName : pathNameList) {
-            String objectName = getObjectName(Paths.get(pathName), ossPath, false);
+            String objectName = getObjectName(Paths.get(pathName), ossPath, pathName.endsWith("/"));
             // 删除对象
             if (ossService.delete(objectName)) {
                 // 删除文件历史版本，如果有的话

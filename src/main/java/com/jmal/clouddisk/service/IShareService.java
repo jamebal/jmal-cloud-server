@@ -136,7 +136,7 @@ public interface IShareService {
      * @param fileId fileId
      * @return ResponseResult
      */
-    Map<String, String> getMountFileInfo(String fileId);
+    Map<String, String> getMountFileInfo(String fileId, String shareToken);
 
     /**
      * 获取挂载文件夹id
@@ -144,7 +144,7 @@ public interface IShareService {
      * @param otherFileId 其他文件id(用于查询基础分享文件夹)
      * @return 文件夹id
      */
-    String getMountFolderId(String path, String otherFileId);
+    String getMountFolderId(String path, String otherFileId, String shareToken);
 
     /**
      * 判断是否是挂载文件

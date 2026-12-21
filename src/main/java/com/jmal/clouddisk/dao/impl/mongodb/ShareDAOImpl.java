@@ -18,6 +18,7 @@ import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
@@ -159,7 +160,8 @@ public class ShareDAOImpl implements IShareDAO {
     @Override
     public List<ShareDO> findAllAndRemoveByFileIdPrefix(String pathName) {
         Query query = new Query();
-        query.addCriteria(Criteria.where(Constants.FILE_ID).regex("^" + pathName));
+        Criteria fileId = Criteria.where(Constants.FILE_ID);
+        query.addCriteria(pathName.endsWith("/") ? fileId.regex("^" + Pattern.quote(pathName)) : fileId.is(pathName));
         return mongoTemplate.findAllAndRemove(query, ShareDO.class);
     }
 

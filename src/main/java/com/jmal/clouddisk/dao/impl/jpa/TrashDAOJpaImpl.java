@@ -56,8 +56,13 @@ public class TrashDAOJpaImpl implements ITrashDAO {
     }
 
     @Override
-    public FileDocument findAndRemoveById(String trashFileId) {
-        TrashEntityDO trashEntityDO = trashRepository.findByPublicId(trashFileId).orElse(null);
+    public List<String> findIdsByUserIdAndIdIn(String userId, List<String> fileIds) {
+        return trashRepository.findIdsByUserIdAndPublicIdIn(userId, fileIds);
+    }
+
+    @Override
+    public FileDocument findAndRemoveByUserIdAndId(String userId, String trashFileId) {
+        TrashEntityDO trashEntityDO = trashRepository.findByUserIdAndPublicId(userId, trashFileId).orElse(null);
         if (trashEntityDO != null) {
             try {
                 writeService.submit(new TrashOperation.DeleteById(trashFileId)).get(10, TimeUnit.SECONDS);
@@ -83,8 +88,8 @@ public class TrashDAOJpaImpl implements ITrashDAO {
     }
 
     @Override
-    public List<FileBaseDTO> findAllFileBaseDTOAndRemoveByIdIn(List<String> fileIds) {
-        List<FileBaseDTO> filesToDelete = trashRepository.findAllTrashFileBaseDTOByIdIn(fileIds);
+    public List<FileBaseDTO> findAllFileBaseDTOAndRemoveByUserIdAndIdIn(String userId, List<String> fileIds) {
+        List<FileBaseDTO> filesToDelete = trashRepository.findAllTrashFileBaseDTOByUserIdAndIdIn(userId, fileIds);
         if (filesToDelete.isEmpty()) {
             return List.of();
         }

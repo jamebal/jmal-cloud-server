@@ -23,8 +23,10 @@ import com.jmal.clouddisk.oss.AbstractOssObject;
 import com.jmal.clouddisk.oss.IOssService;
 import com.jmal.clouddisk.oss.OssConfigService;
 import com.jmal.clouddisk.oss.web.WebOssService;
+import com.jmal.clouddisk.oss.web.WebOssCommonService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileVersionService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileNameUtils;
@@ -32,6 +34,7 @@ import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.Pair;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.catalina.connector.ClientAbortException;
@@ -48,19 +51,18 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
@@ -173,41 +175,97 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
         return metadata;
     }
 
-    private Pair<InputStream, String> getInputStream(FileHistoryDTO fileHistoryDTO) {
+    private Pair<InputStream, String> getInputStream(FileHistoryDTO version) {
+        String charset = version.getCharset();
+        if (CharSequenceUtil.isBlank(charset)) {
+            try {
+                charset = getCharset(fileHistoryDAO.getInputStream(version.getFileId(), version.getId()));
+            } catch (IOException e) {
+                throw new CommonException(ExceptionType.FILE_NOT_FIND);
+            }
+        }
+        InputStream stream = null;
         try {
-            InputStream inputStream = fileHistoryDAO.getInputStream(fileHistoryDTO.getFileId(), fileHistoryDTO.getId());
-            if (inputStream == null) {
-                return Pair.of(new ByteArrayInputStream(new byte[0]), CharsetUtil.UTF_8);
+            stream = fileHistoryDAO.getInputStream(version.getFileId(), version.getId());
+            if (stream == null) {
+                throw new CommonException(ExceptionType.FILE_NOT_FIND);
             }
-            if (CharSequenceUtil.isBlank(fileHistoryDTO.getCharset())) {
-                // 没有保存字符集，自动检测
-                String charset = getCharset(fileHistoryDAO.getInputStream(fileHistoryDTO.getFileId(), fileHistoryDTO.getId()));
-                fileHistoryDTO.setCharset(charset);
-            }
-            return MyFileUtils.gzipDecompress(inputStream, "gzip".equals(fileHistoryDTO.getCompression()), fileHistoryDTO.getCharset());
+            return MyFileUtils.gzipDecompress(stream, "gzip".equals(version.getCompression()), charset);
         } catch (IOException e) {
-            return Pair.of(new ByteArrayInputStream(new byte[0]), CharsetUtil.UTF_8);
+            IOUtils.closeQuietly(stream);
+            throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
     }
 
     @Override
     public ResponseResult<List<GridFSBO>> listFileVersion(String fileId, Integer pageSize, Integer pageIndex) {
-        Path prePath = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath != null) {
-            String objectName = WebOssService.getObjectName(prePath, ossPath, false);
-            return getS3VersionListResult(pageSize, pageIndex, ossPath, objectName);
-        }
         Sort sort = Sort.by(Sort.Direction.DESC, Constants.UPLOAD_DATE);
-        Page<GridFSBO> page = listFileVersionBySort(fileId, pageSize, pageIndex, sort);
+        Page<GridFSBO> page = listOwnedVersions(fileId, pageSize, pageIndex, sort);
         return ResultUtil.success(page.getContent()).setCount(page.getTotalElements());
     }
 
+    private Page<GridFSBO> listOwnedVersions(String fileId, Integer pageSize, Integer pageIndex, Sort sort) {
+        OssHistory oss = resolveOssHistory(fileId);
+        if (oss != null) {
+            return oss.service().listObjectVersions(oss.objectName(), pageSize, pageIndex);
+        }
+        requireOwnedFile(fileId);
+        return listFileVersionBySort(fileId, pageSize, pageIndex, sort);
+    }
 
-    private static ResponseResult<List<GridFSBO>> getS3VersionListResult(Integer pageSize, Integer pageIndex, String ossPath, String objectName) {
-        IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        Page<GridFSBO> page = ossService.listObjectVersions(objectName, pageSize, pageIndex);
-        return ResultUtil.success(page.getContent()).setCount(page.getTotalElements());
+    private FileDocument requireOwnedFile(String fileId) {
+        if (CharSequenceUtil.isBlank(fileId)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        FileDocument file = fileService.getFileDocumentById(fileId, true);
+        if (file == null || !fileId.equals(file.getId()) || file.getMountFileId() != null || file.getOssFolder() != null) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        ShareAccess.requireOwner(userLoginHolder.getUserId(), file.getUserId());
+        return file;
+    }
+
+    private OwnedVersion requireOwnedVersion(String versionId, String expectedFileId) {
+        FileHistoryDTO version = CharSequenceUtil.isBlank(versionId) ? null : fileHistoryDAO.getFileHistoryDTO(versionId);
+        if (version == null || !versionId.equals(version.getId())
+                || (expectedFileId != null && !expectedFileId.equals(version.getFileId()))) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return new OwnedVersion(version, requireOwnedFile(version.getFileId()));
+    }
+
+    private record OwnedVersion(FileHistoryDTO version, FileDocument file) {
+    }
+
+    private OssHistory resolveOssHistory(String fileId) {
+        if (CharSequenceUtil.isBlank(fileId)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        Path path = UploadPaths.directory(fileId);
+        String ossPath = UploadPaths.ossPath(path);
+        if (ossPath == null) {
+            return null;
+        }
+        if (CharSequenceUtil.isBlank(userLoginHolder.getUserId())
+                || !WebOssCommonService.getUsernameByOssPath(ossPath).equals(userLoginHolder.getUsername())
+                || path.getNameCount() <= 2) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return new OssHistory(OssConfigService.getOssStorageService(ossPath),
+                WebOssService.getObjectName(path, ossPath, false));
+    }
+
+    private record OssHistory(IOssService service, String objectName) {
+        AbstractOssObject open(String versionId) {
+            return service.getAbstractOssObject(objectName, requireVersionId(versionId));
+        }
+    }
+
+    private static String requireVersionId(String versionId) {
+        if (CharSequenceUtil.isBlank(versionId)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return versionId;
     }
 
     private Page<GridFSBO> listFileVersionBySort(String fileId, Integer pageSize, Integer pageIndex, Sort sort) {
@@ -218,7 +276,7 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
     @Override
     public ResponseResult<List<OfficeHistory>> officeListFileVersion(String path, Integer pageSize, Integer pageIndex) {
         Sort sort = Sort.by(Sort.Direction.ASC, Constants.UPLOAD_DATE);
-        Page<GridFSBO> page = listFileVersionBySort(path, pageSize, pageIndex, sort);
+        Page<GridFSBO> page = listOwnedVersions(path, pageSize, pageIndex, sort);
         List<GridFSBO> gridFSBOList = page.getContent();
         final long versionOffset = (long)(pageIndex - 1) * pageSize;
         List<OfficeHistory> officeHistoryList = IntStream.range(0, gridFSBOList.size())
@@ -244,64 +302,50 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
 
     @Override
     public ResponseResult<List<GridFSBO>> listFileVersionByPath(String path, Integer pageSize, Integer pageIndex) {
-        String fileId = null;
+        String userId = userLoginHolder.getUserId();
         String username = userLoginHolder.getUsername();
-        Path prePth = Paths.get(username, path);
-        String ossPath = CaffeineUtil.getOssPath(prePth);
-        if (ossPath != null) {
-            String objectName = WebOssService.getObjectName(prePth, ossPath, false);
-            return getS3VersionListResult(pageSize, pageIndex, ossPath, objectName);
-        } else {
-            Path filePath = Paths.get(FileNameUtils.decodeAndCheckPath(path));
-            String relativePath = File.separator;
-            if (filePath.getNameCount() > 1) {
-                relativePath += filePath.subpath(0, filePath.getNameCount() - 1) + File.separator;
-            }
-            String userId = userLoginHolder.getUserId();
-            FileDocument fileDocument = commonUserFileService.getFileDocumentByPath(relativePath, filePath.getFileName().toString(), userId);
-            if (fileDocument == null) {
-                return ResultUtil.success(new ArrayList<>());
-            }
-            if (fileDocument.getId() != null) {
-                fileId = fileDocument.getId();
-            }
+        if (CharSequenceUtil.isBlank(userId) || CharSequenceUtil.isBlank(username)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
-        if (CharSequenceUtil.isBlank(fileId)) {
-            return ResultUtil.success(new ArrayList<>());
+        Path filePath = UploadPaths.directory(FileNameUtils.decodeAndCheckPath(path));
+        Path userPath = UploadPaths.userPath(username, filePath);
+        if (UploadPaths.ossPath(userPath) != null) {
+            return listFileVersion(userPath.toString(), pageSize, pageIndex);
         }
-        return listFileVersion(fileId, pageSize, pageIndex);
+        if (filePath.toString().isEmpty()) {
+            return ResultUtil.success(List.of());
+        }
+        String relativePath = filePath.getParent() == null ? File.separator
+                : File.separator + filePath.getParent() + File.separator;
+        FileDocument file = commonUserFileService.getFileDocumentByPath(relativePath, filePath.getFileName().toString(), userId);
+        if (file == null) {
+            return ResultUtil.success(List.of());
+        }
+        ShareAccess.requireOwner(userId, file.getUserId());
+        return listFileVersion(file.getId(), pageSize, pageIndex);
     }
 
     @Override
     public FileDocument getFileById(String gridFSId, String fileId) {
-        Path prePath = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath != null) {
-            String objectName = WebOssService.getObjectName(prePath, ossPath, false);
-            IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-            AbstractOssObject abstractOssObject = ossService.getAbstractOssObject(objectName, gridFSId);
-            if (abstractOssObject == null) {
-                return null;
-            }
-            FileDocument fileDocument = new FileDocument();
-            fileDocument.setName(abstractOssObject.getFileInfo().getName());
-            fileDocument.setSize(abstractOssObject.getFileInfo().getSize());
-            try (InputStream inputStream = abstractOssObject.getInputStream()) {
-                String content = IOUtils.toString(inputStream, StandardCharsets.UTF_8);
-                fileDocument.setContentText(content);
+        OssHistory oss = resolveOssHistory(fileId);
+        if (oss != null) {
+            try (AbstractOssObject object = oss.open(gridFSId)) {
+                if (object == null) {
+                    return null;
+                }
+                FileDocument document = new FileDocument();
+                document.setName(object.getFileInfo().getName());
+                document.setSize(object.getFileInfo().getSize());
+                document.setContentText(IOUtils.toString(object.getInputStream(), StandardCharsets.UTF_8));
+                return document;
             } catch (IOException e) {
                 log.error(e.getMessage(), e);
+                return null;
             }
-            return fileDocument;
         }
-        FileHistoryDTO fileHistoryDTO = fileHistoryDAO.getFileHistoryDTO(gridFSId);
-        if (fileHistoryDTO == null) {
-            return null;
-        }
-        FileDocument fileDocument = fileService.getById(fileHistoryDTO.getFileId());
-        if (fileDocument == null) {
-            return null;
-        }
+        OwnedVersion owned = requireOwnedVersion(gridFSId, fileId);
+        FileHistoryDTO fileHistoryDTO = owned.version();
+        FileDocument fileDocument = new FileDocument();
         fileDocument.setSize(fileHistoryDTO.getSize());
         fileDocument.setName(fileHistoryDTO.getFilename());
         Pair<InputStream, String> pair = getInputStream(fileHistoryDTO);
@@ -316,11 +360,8 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
 
     @Override
     public StreamingResponseBody getStreamFileById(String gridFSId) {
+        FileHistoryDTO fileHistoryDTO = requireOwnedVersion(gridFSId, null).version();
         return outputStream -> {
-            FileHistoryDTO fileHistoryDTO = fileHistoryDAO.getFileHistoryDTO(gridFSId);
-            if (fileHistoryDTO == null) {
-                return;
-            }
             Pair<InputStream, String> pair = getInputStream(fileHistoryDTO);
             try (InputStream inputStream = pair.getLeft()) {
                 byte[] buffer = new byte[8192];
@@ -349,18 +390,15 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
 
     @Override
     public void deleteOne(String id, String fileId) {
-        Path prePath = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath != null) {
-            String objectName = WebOssService.getObjectName(prePath, ossPath, false);
-            IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-            boolean deleted = ossService.deleteObject(objectName, id);
-            if (!deleted) {
+        OssHistory oss = resolveOssHistory(fileId);
+        if (oss != null) {
+            if (!oss.service().deleteObject(oss.objectName(), requireVersionId(id))) {
                 throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "删除版本失败");
             }
             return;
         }
-        fileHistoryDAO.deleteByIdIn(List.of(id));
+        FileHistoryDTO version = requireOwnedVersion(id, fileId).version();
+        fileHistoryDAO.deleteByIdIn(List.of(version.getId()));
     }
 
     @Override
@@ -370,29 +408,24 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
 
     @Override
     public Long recovery(String gridFSId, String fileId) {
-        Path prePath = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath != null) {
-            String objectName = WebOssService.getObjectName(prePath, ossPath, false);
-            IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-            ossService.restoreVersion(objectName, gridFSId);
+        OssHistory oss = resolveOssHistory(fileId);
+        if (oss != null) {
+            oss.service().restoreVersion(oss.objectName(), requireVersionId(gridFSId));
             return Instant.now().toEpochMilli();
         }
-        FileHistoryDTO fileHistoryDTO = fileHistoryDAO.getFileHistoryDTO(gridFSId);
-        if (fileHistoryDTO == null) {
-            throw new CommonException(ExceptionType.FILE_NOT_FIND);
-        }
-        fileId = fileHistoryDTO.getFileId();
-        FileDocument fileDocument = fileService.getById(fileId);
-        if (fileDocument == null) {
-            throw new CommonException(ExceptionType.FILE_NOT_FIND);
-        }
+        OwnedVersion owned = requireOwnedVersion(gridFSId, fileId);
+        FileHistoryDTO fileHistoryDTO = owned.version();
         String username = userLoginHolder.getUsername();
-        if (CharSequenceUtil.isBlank(username)) {
-            throw new CommonException(ExceptionType.LOGIN_EXCEPTION);
-        }
-        File file = Paths.get(fileProperties.getRootDir(), username, fileDocument.getPath(), fileHistoryDTO.getFilename()).toFile();
-        if (!file.exists()) {
+        File file;
+        try {
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            Path relative = UploadPaths.userPath(username, UploadPaths.documentFolder(owned.file()));
+            Path path = UploadPaths.local(root, relative, false);
+            if (!Files.isRegularFile(path)) {
+                throw new CommonException(ExceptionType.FILE_NOT_FIND);
+            }
+            file = path.toFile();
+        } catch (IOException e) {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
         if (CommonFileService.isLock(file, fileProperties.getRootDir(), username)) {
@@ -412,15 +445,11 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
 
     @Override
     public ResponseEntity<InputStreamResource> readHistoryFile(String gridFSId, String fileId) {
-        Path prePath = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(prePath);
-        if (ossPath != null) {
-            return getInputStreamResourceResponseEntity(gridFSId, prePath, ossPath);
+        OssHistory oss = resolveOssHistory(fileId);
+        if (oss != null) {
+            return getInputStreamResourceResponseEntity(oss.open(gridFSId));
         }
-        FileHistoryDTO fileHistoryDTO = fileHistoryDAO.getFileHistoryDTO(gridFSId);
-        if (fileHistoryDTO == null) {
-            return ResponseEntity.notFound().build();
-        }
+        FileHistoryDTO fileHistoryDTO = requireOwnedVersion(gridFSId, fileId).version();
         Pair<InputStream, String> pair = getInputStream(fileHistoryDTO);
         InputStream inputStream = pair.getLeft();
         try {
@@ -437,10 +466,7 @@ public class FileVersionServiceImpl implements IFileVersionService, ApplicationL
         return ResponseEntity.notFound().build();
     }
 
-    private static ResponseEntity<InputStreamResource> getInputStreamResourceResponseEntity(String gridFSId, Path prePath, String ossPath) {
-        String objectName = WebOssService.getObjectName(prePath, ossPath, false);
-        IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        AbstractOssObject abstractOssObject = ossService.getAbstractOssObject(objectName, gridFSId);
+    private static ResponseEntity<InputStreamResource> getInputStreamResourceResponseEntity(AbstractOssObject abstractOssObject) {
         if (abstractOssObject == null) {
             return ResponseEntity.notFound().build();
         }

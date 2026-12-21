@@ -53,6 +53,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
+import java.util.regex.Pattern;
+
 import static com.jmal.clouddisk.service.IUserService.USER_ID;
 import static com.jmal.clouddisk.service.impl.CommonFileService.COLLECTION_NAME;
 
@@ -568,16 +570,9 @@ public class FileDAOImpl implements IFileDAO {
 
     @Override
     public void removeTagsByTagIdIn(List<String> removeTagIds) {
-        Query query = new Query();
-        query.addCriteria(Criteria.where("tags.tagId").in(removeTagIds));
-        List<FileDocument> fileDocumentList = mongoTemplate.find(query, FileDocument.class);
-        fileDocumentList.parallelStream().forEach(fileDocument -> {
-            List<Tag> tagList = fileDocument.getTags();
-            tagList.removeIf(tagDTO -> removeTagIds.contains(tagDTO.getTagId()));
-            Update update = new Update();
-            update.set("tags", mongoTemplate.getConverter().convertToMongoType(tagList));
-            mongoTemplate.updateMulti(query, update, FileDocument.class);
-        });
+        Query query = Query.query(Criteria.where("tags.tagId").in(removeTagIds));
+        Update update = new Update().pull("tags", new org.bson.Document("tagId", new org.bson.Document("$in", removeTagIds)));
+        mongoTemplate.updateMulti(query, update, FileDocument.class);
     }
 
     @Override
@@ -713,24 +708,29 @@ public class FileDAOImpl implements IFileDAO {
     @Override
     public List<FileDocument> findAllAndRemoveByIdPrefix(String fileId) {
         Query query = new Query();
-        query.addCriteria(Criteria.where("_id").regex("^" + fileId));
+        query.addCriteria(ossIdCriteria("_id", fileId));
         return mongoTemplate.findAllAndRemove(query, FileDocument.class);
     }
 
     @Override
     public List<FileDocument> findAllAndRemoveByMountFileIdPrefix(String pathName) {
         Query query = new Query();
-        query.addCriteria(Criteria.where(Constants.MOUNT_FILE_ID_FIELD).regex("^" + pathName));
+        query.addCriteria(ossIdCriteria(Constants.MOUNT_FILE_ID_FIELD, pathName));
         return mongoTemplate.findAllAndRemove(query, FileDocument.class);
     }
 
     @Override
     public List<String> findIdsAndRemoveByIdPrefix(String pathName) {
         Query query = new Query();
-        query.addCriteria(Criteria.where("_id").regex("^" + pathName));
+        query.addCriteria(ossIdCriteria("_id", pathName));
         query.fields().include("_id");
         List<FileDocument> list = mongoTemplate.findAllAndRemove(query, FileDocument.class);
         return list.stream().map(FileDocument::getId).toList();
+    }
+
+    private static Criteria ossIdCriteria(String field, String path) {
+        Criteria criteria = Criteria.where(field);
+        return path.endsWith("/") ? criteria.regex("^" + Pattern.quote(path)) : criteria.is(path);
     }
 
     @Override

@@ -26,11 +26,13 @@ import com.jmal.clouddisk.util.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -67,7 +69,7 @@ public class ShareServiceImpl implements IShareService {
             return ResultUtil.warning("文件不存在");
         }
         String userId = userLoginHolder.getUserId();
-        if (CharSequenceUtil.isBlank(userId) || !userId.equals(file.getUserId()) || file.getMountFileId() != null) {
+        if (!ShareAccess.isOwner(userId, file.getUserId()) || file.getMountFileId() != null) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
         share.setUserId(userId);
@@ -138,8 +140,9 @@ public class ShareServiceImpl implements IShareService {
     private ResponseResult<Object> subShare(String shortId, FileDocument file) {
         ShareDO share = new ShareDO();
         ShareDO fatherShare = getShare(file.getShareId());
-        if (fatherShare == null) {
-            throw new CommonException(ExceptionType.WARNING.getCode(), "遇到一点问题, 请稍后再试");
+        if (!ShareAccess.isActive(fatherShare) || !ShareAccess.isOwner(file.getUserId(), fatherShare.getUserId())
+                || !ShareAccess.contains(shareFileById(fatherShare.getFileId()), file)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
         BeanUtils.copyProperties(fatherShare, share);
         share.setId(null);
@@ -300,13 +303,15 @@ public class ShareServiceImpl implements IShareService {
 
     @Override
     public boolean hasSubShare(List<String> shareIdList) {
+        shareIdList.forEach(this::requireOwnedShare);
         return shareDAO.existsSubShare(shareIdList);
     }
 
     @Override
     public boolean folderSubShare(String fileId) {
         FileBaseDTO fileBaseDTO = fileDAO.findFileBaseDTOById(fileId);
-        if (fileBaseDTO == null || !BooleanUtil.isTrue(fileBaseDTO.getIsFolder())) {
+        ShareAccess.requireOwner(userLoginHolder.getUserId(), fileBaseDTO == null ? null : fileBaseDTO.getUserId());
+        if (!BooleanUtil.isTrue(fileBaseDTO.getIsFolder())) {
             return false;
         }
         return fileDAO.existsFolderSubShare(fileBaseDTO.getUserId(), ReUtil.escape(fileBaseDTO.getPath() + fileBaseDTO.getName() + "/"));
@@ -327,7 +332,7 @@ public class ShareServiceImpl implements IShareService {
             throw new CommonException(ExceptionType.WARNING.getCode(), Constants.LINK_FAILED);
         }
         FileDocument root = activeShareRoot(share);
-        validShare(shareToken, share);
+        validShareCode(shareToken, share);
         return new ShareAccess(share, root);
     }
 
@@ -470,8 +475,8 @@ public class ShareServiceImpl implements IShareService {
     }
 
     @Override
-    public Map<String, String> getMountFileInfo(String fileId) {
-        MountedShare mount = findMountedShare(fileId, null);
+    public Map<String, String> getMountFileInfo(String fileId, String shareToken) {
+        MountedShare mount = findMountedShare(fileId, null, shareToken);
         if (mount == null) {
             throw new CommonException(ExceptionType.WARNING.getCode(), "挂载文件不存在");
         }
@@ -489,14 +494,14 @@ public class ShareServiceImpl implements IShareService {
     }
 
     @Override
-    public String getMountFolderId(String path, String otherFileId) {
+    public String getMountFolderId(String path, String otherFileId, String shareToken) {
         Path breadcrumb;
         try {
             breadcrumb = UploadPaths.directory(path);
         } catch (CommonException | IllegalArgumentException e) {
             return "";
         }
-        MountedShare mount = findMountedShare(otherFileId, breadcrumb);
+        MountedShare mount = findMountedShare(otherFileId, breadcrumb, shareToken);
         if (mount == null) {
             return "";
         }
@@ -508,7 +513,7 @@ public class ShareServiceImpl implements IShareService {
     private record MountedShare(FileDocument root, FileDocument target, Path path) {
     }
 
-    private MountedShare findMountedShare(String fileId, Path breadcrumb) {
+    private MountedShare findMountedShare(String fileId, Path breadcrumb, String shareToken) {
         String userId = userLoginHolder.getUserId();
         if (CharSequenceUtil.isBlank(userId)) {
             return null;
@@ -522,7 +527,7 @@ public class ShareServiceImpl implements IShareService {
             if (!target.getUserId().equals(mountedRoot.getUserId())) {
                 continue;
             }
-            MountedShare mount = resolveMountedShare(userId, mountedRoot.getId(), target, breadcrumb);
+            MountedShare mount = resolveMountedShare(userId, mountedRoot.getId(), target, breadcrumb, shareToken);
             if (mount != null && (result == null || mount.path().getNameCount() > result.path().getNameCount())) {
                 result = mount;
             }
@@ -530,11 +535,11 @@ public class ShareServiceImpl implements IShareService {
         return result;
     }
 
-    private MountedShare resolveMountedShare(String userId, String rootId, FileDocument target, Path breadcrumb) {
+    private MountedShare resolveMountedShare(String userId, String rootId, FileDocument target, Path breadcrumb, String shareToken) {
         ShareDO share = getShareByFileId(rootId);
         try {
             FileDocument root = activeShareRoot(share);
-            if (!Boolean.TRUE.equals(root.getIsFolder()) || !ShareAccess.contains(root, target)) {
+            if (!Boolean.TRUE.equals(root.getIsFolder()) || !new ShareAccess(share, root).permits(target, shareToken)) {
                 return null;
             }
             String parent = fileDAO.findMountFilePath(root.getId(), userId);
@@ -574,7 +579,7 @@ public class ShareServiceImpl implements IShareService {
     public ResponseResult<Object> accessShare(ShareAccess access, Integer pageIndex, Integer pageSize, Boolean showFolderSize) {
         FileDocument root = access.root();
         if (!Boolean.TRUE.equals(root.getIsFolder())) {
-            return ResultUtil.success(List.of(root));
+            return ResultUtil.success(List.of(ShareAccess.withoutExtractionCode(root)));
         }
         return accessShareOpenDir(access, root.getId(), pageIndex, pageSize, showFolderSize);
     }
@@ -584,24 +589,8 @@ public class ShareServiceImpl implements IShareService {
         if (checkWhetherExpired(shareDO)) {
             throw new CommonException(ExceptionType.WARNING.getCode(), Constants.LINK_FAILED);
         }
-        // 检查是否为私密链接
-        if (BooleanUtil.isTrue(shareDO.getIsPrivacy())) {
-            // 先检查有没有share-token
-            if (CharSequenceUtil.isBlank(shareToken)) {
-                String userId = userLoginHolder.getUserId();
-                if (CharSequenceUtil.isBlank(userId)) {
-                    shareValidFailed(shareDO);
-                }
-                if (existsMountFile(shareDO.getFileId(), userId)) {
-                    return;
-                }
-            }
-            // 再检查share-token是否正确
-            ShortSignedIdUtil.VerificationResult result = ShortSignedIdUtil.verifyToken(shareToken, shareDO.getExtractionCode());
-            if (!shareDO.getId().equals(result.getKey()) || !result.isValid()) {
-                // 验证失败
-                shareValidFailed(shareDO);
-            }
+        if (!ShareAccess.tokenMatches(shareDO, shareToken)) {
+            shareValidFailed(shareDO);
         }
     }
 
@@ -642,15 +631,7 @@ public class ShareServiceImpl implements IShareService {
      * @return 是否过期 true:过期 false:未过期
      */
     private boolean checkWhetherExpired(ShareDO shareDO) {
-        if (shareDO != null) {
-            LocalDateTime expireDate = shareDO.getExpireDate();
-            if (expireDate == null) {
-                return false;
-            }
-            LocalDateTime now = LocalDateTime.now(TimeUntils.ZONE_ID);
-            return !expireDate.isAfter(now);
-        }
-        return true;
+        return !ShareAccess.isActive(shareDO);
     }
 
     @Override
@@ -679,7 +660,7 @@ public class ShareServiceImpl implements IShareService {
             uploadApiParamDTO.setUsername(username);
         }
         uploadApiParamDTO.setShowFolderSize(showFolderSize);
-        return fileService.searchFileAndOpenDir(uploadApiParamDTO, folder.getId(), null);
+        return fileService.openAuthorizedDirectory(uploadApiParamDTO, folder);
     }
 
     public Page<ShareDO> getShareList(UploadApiParamDTO upload) {
@@ -702,10 +683,10 @@ public class ShareServiceImpl implements IShareService {
         if (notExistFileIdList.isEmpty()) {
             return shareDOPage;
         }
-        // 删除shareDOList中的fileId不在fileDocumentList中的数据
-        shareDAO.removeByFileIdIn(notExistFileIdList);
-        shareDOList.removeIf(shareDO -> notExistFileIdList.contains(shareDO.getFileId()));
-        return shareDOPage;
+        List<ShareDO> existing = shareDOList.stream()
+                .filter(share -> !notExistFileIdList.contains(share.getFileId())).toList();
+        return new PageImpl<>(existing, shareDOPage.getPageable(),
+                shareDOPage.getTotalElements() - notExistFileIdList.size());
     }
 
     private ShareDO findByFileId(String fileId) {
@@ -724,11 +705,29 @@ public class ShareServiceImpl implements IShareService {
 
     @Override
     public ResponseResult<Object> cancelShare(String[] shareId) {
-        List<ShareDO> shareDOList = shareDAO.findAllAndRemove(List.of(shareId));
+        String userId = userLoginHolder.getUserId();
+        if (shareId == null || shareId.length == 0 || Arrays.stream(shareId).anyMatch(CharSequenceUtil::isBlank)) {
+            throw new CommonException(ExceptionType.MISSING_PARAMETERS);
+        }
+        List<String> ids = Arrays.stream(shareId).distinct().toList();
+        for (String id : ids) {
+            ShareDO share = requireOwnedShare(id);
+            FileDocument file = commonFileService.getById(share.getFileId());
+            if (file != null) {
+                ShareAccess.requireOwner(userId, file.getUserId());
+            }
+        }
+        List<ShareDO> shareDOList = shareDAO.findAllAndRemove(ids);
         if (!shareDOList.isEmpty()) {
             shareDOList.forEach(this::removeShareProperty);
         }
         return ResultUtil.success();
+    }
+
+    private ShareDO requireOwnedShare(String id) {
+        ShareDO share = CharSequenceUtil.isBlank(id) ? null : shareDAO.findById(id);
+        ShareAccess.requireOwner(userLoginHolder.getUserId(), share == null ? null : share.getUserId());
+        return share;
     }
 
     /**

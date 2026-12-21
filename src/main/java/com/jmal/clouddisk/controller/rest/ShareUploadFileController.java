@@ -10,6 +10,7 @@ import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.IShareService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.util.FileNameUtils;
@@ -102,7 +103,7 @@ public class ShareUploadFileController {
         String fileId = upload.getFileId();
         FileDocument destination = CharSequenceUtil.isBlank(fileId) || "null".equals(fileId) || share.getFileId().equals(fileId)
                 ? root : requireFolderDocument(fileId);
-        if (!Objects.equals(share.getUserId(), root.getUserId()) || !UploadPaths.isWithin(root, destination)) {
+        if (!Objects.equals(share.getUserId(), root.getUserId()) || !ShareAccess.contains(root, destination)) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
 
@@ -113,7 +114,7 @@ public class ShareUploadFileController {
 
     private FileDocument requireFolderDocument(String fileId) {
         FileDocument document = commonFileService.getFileDocumentById(fileId, true);
-        if (document == null) {
+        if (document == null || !fileId.equals(document.getId()) || !Boolean.TRUE.equals(document.getIsFolder())) {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
         return document;

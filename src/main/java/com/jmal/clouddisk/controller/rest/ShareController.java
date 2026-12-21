@@ -7,6 +7,7 @@ import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
 import com.jmal.clouddisk.interceptor.ShareFileInterceptor;
+import com.jmal.clouddisk.model.OperationPermission;
 import com.jmal.clouddisk.model.LogOperation;
 import com.jmal.clouddisk.model.ShareDO;
 import com.jmal.clouddisk.model.SharerDTO;
@@ -186,7 +187,7 @@ public class ShareController {
         if (fileIds == null || fileIds.length == 0) {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS);
         }
-        ShareAccess access = authorizeShare(request, shareId);
+        ShareAccess access = authorizeDownload(request, shareId);
         List<FileDocument> files = Arrays.stream(fileIds).distinct()
                 .map(fileId -> shareService.requireSharedFile(access, fileId)).toList();
         fileService.publicPackageDownload(request, response, files);
@@ -201,7 +202,8 @@ public class ShareController {
             FileDocument file = commonFileService.getById(fileId);
             shareId = file == null ? null : file.getShareId();
         }
-        FileDocument file = requireSharedFile(request, shareId, fileId);
+        ShareAccess access = authorizeDownload(request, shareId);
+        FileDocument file = shareService.requireSharedFile(access, fileId);
         fileService.publicPackageDownload(request, response, List.of(file));
     }
 
@@ -261,7 +263,7 @@ public class ShareController {
         if (ossPath != null) {
             return ResultUtil.success(webOssService.readToText(ossPath, prePth, content));
         }
-        return ResultUtil.success(fileService.getById(file.getId(), content));
+        return ResultUtil.success(fileService.getById(file.getId(), content).map(ShareAccess::withoutExtractionCode));
     }
 
     @Operation(summary = "流式读取simText文件")
@@ -280,6 +282,14 @@ public class ShareController {
         return FileResponsePolicy.textStream(responseBody);
     }
 
+    private ShareAccess authorizeDownload(HttpServletRequest request, String shareId) {
+        ShareAccess access = authorizeShare(request, shareId);
+        if (!access.allowsAny(OperationPermission.DOWNLOAD)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return access;
+    }
+
     private ShareAccess authorizeShare(HttpServletRequest request, String shareId) {
         return shareService.authorizeShare(ShareFileInterceptor.requestShareToken(request), shareId);
     }
@@ -292,21 +302,21 @@ public class ShareController {
     @GetMapping("/public/file_info")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> getFileById(HttpServletRequest request, @RequestParam String fileId, @RequestParam String shareId) {
-        return ResultUtil.success(requireSharedFile(request, shareId, fileId));
+        return ResultUtil.success(ShareAccess.withoutExtractionCode(requireSharedFile(request, shareId, fileId)));
     }
 
     @Operation(summary = "挂用户获取分享文件信息")
     @GetMapping("/mount/file_info")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    public ResponseResult<Map<String, String>> getMountFileInfo(@RequestParam String fileId) {
-        return ResultUtil.success(shareService.getMountFileInfo(fileId));
+    public ResponseResult<Map<String, String>> getMountFileInfo(HttpServletRequest request, @RequestParam String fileId) {
+        return ResultUtil.success(shareService.getMountFileInfo(fileId, ShareFileInterceptor.requestShareToken(request)));
     }
 
     @Operation(summary = "挂用户获取目录Id")
     @GetMapping("/mount/folder/id")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
-    public ResponseResult<String> getMountFolderId(@RequestParam String otherFileId, @RequestParam String path) {
-        return ResultUtil.success(shareService.getMountFolderId(path, otherFileId));
+    public ResponseResult<String> getMountFolderId(HttpServletRequest request, @RequestParam String otherFileId, @RequestParam String path) {
+        return ResultUtil.success(shareService.getMountFolderId(path, otherFileId, ShareFileInterceptor.requestShareToken(request)));
     }
 
 }
