@@ -32,8 +32,10 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.jmal.clouddisk.controller.rest.ShareController.SHARE_EXPIRED;
 import static com.jmal.clouddisk.webdav.MyWebdavServlet.PATH_DELIMITER;
@@ -59,6 +61,8 @@ public class ShareServiceImpl implements IShareService {
     private final UserLoginHolder userLoginHolder;
 
     private final LuceneService luceneService;
+
+    private final ShareCodeAttemptLimiter shareCodeAttempts = new ShareCodeAttemptLimiter();
 
     @Override
     public ResponseResult<Object> generateLink(ShareDO share) {
@@ -285,17 +289,37 @@ public class ShareServiceImpl implements IShareService {
 
     @Override
     public ResponseResult<Object> validShareCode(String shareId, String shareCode) {
-        ShareDO shareDO = shareDAO.findById(shareId);
-        if (shareDO == null) {
+        ShareDO share = shareDAO.findById(shareId);
+        if (share == null || CharSequenceUtil.isBlank(share.getId())) {
             return ResultUtil.warning(Constants.LINK_FAILED);
         }
-        if (shareCode.equals(shareDO.getExtractionCode())) {
-            // 验证成功 返回share-token
-            // share-token有效期为3个小时
-            String shareToken = ShortSignedIdUtil.generateToken(shareId, shareDO.getExtractionCode());
-            return ResultUtil.success(shareToken);
+        String extractionCode = share.getExtractionCode();
+        if (!shareCodeAttempts.verify(shareCodeAttemptKey(share, extractionCode),
+                () -> shareCode != null && shareCode.equals(extractionCode))) {
+            return ResultUtil.warning("提取码有误");
         }
-        return ResultUtil.warning("提取码有误");
+        return ResultUtil.success(ShortSignedIdUtil.generateToken(share.getId(), extractionCode));
+    }
+
+    private String shareCodeAttemptKey(ShareDO share, String extractionCode) {
+        String shareId = share.getId();
+        if (extractionCode == null || CharSequenceUtil.isBlank(share.getFatherShareId())) {
+            return shareId;
+        }
+        Set<String> visited = new HashSet<>();
+        visited.add(shareId);
+        while (CharSequenceUtil.isNotBlank(share.getFatherShareId())) {
+            ShareDO parent = shareDAO.findById(share.getFatherShareId());
+            if (parent == null || CharSequenceUtil.isBlank(parent.getId())
+                    || !extractionCode.equals(parent.getExtractionCode())) {
+                break;
+            }
+            if (!visited.add(parent.getId())) {
+                return shareId;
+            }
+            share = parent;
+        }
+        return share.getId();
     }
 
     @Override
