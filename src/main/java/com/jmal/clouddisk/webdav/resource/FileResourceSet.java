@@ -52,6 +52,20 @@ public class FileResourceSet extends AbstractFileResourceSet {
                 !name.equals(".") && !name.equals("..");
     }
 
+    public boolean shouldSkipCache(String path) {
+        Path resourcePath = Paths.get(path);
+        if (getOssMount(resourcePath) != null) {
+            // OSS labels and response bytes must be checked against fresh object metadata.
+            return resourcePath.getNameCount() > 2 && !OssFileResource.convertsProperties(path);
+        }
+        if (!LocalFileResource.supportsCompatibilityETag(path)) {
+            return false;
+        }
+        // Keep the current local metadata and the resource used to serve bytes out of Tomcat's cache.
+        File local = file(path, true);
+        return local != null && local.isFile() && local.length() < LocalFileResource.COMPATIBILITY_ETAG_SIZE_LIMIT;
+    }
+
     @Override
     public WebResource getResource(String path) {
         checkPath(path);
@@ -61,11 +75,15 @@ public class FileResourceSet extends AbstractFileResourceSet {
         String ossPath = getOssMount(prePath);
         if (ossPath != null && prePath.getNameCount() > 2) {
             IOssService service = OssConfigService.getOssStorageService(ossPath);
-            FileInfo fileInfo = service.getFileInfo(path.substring(ossPath.length() + 1));
+            String objectName = path.substring(ossPath.length() + 1);
+            FileInfo fileInfo = service.getFileInfo(objectName);
             if (fileInfo == null) {
                 return new EmptyResource(root, path);
             }
-            return new OssFileResource(root, path, fileInfo, isReadOnly(), getManifest(), service);
+            // BaseOssService can serve this path while a WebDAV upload is waiting to be sent to OSS.
+            Path stagingPath = objectName.equals(fileInfo.getKey())
+                    ? Paths.get(getBase(), ossPath, objectName) : null;
+            return new OssFileResource(root, path, fileInfo, isReadOnly(), getManifest(), service, stagingPath);
         } else {
             f = file(path, false);
         }

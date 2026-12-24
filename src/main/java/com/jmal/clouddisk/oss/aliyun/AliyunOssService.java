@@ -216,7 +216,9 @@ public class AliyunOssService implements IOssService {
     public ObjectHead headObject(String objectName) {
         try {
             ObjectMetadata metadata = ossClient.getObjectMetadata(bucketName, objectName);
-            return new ObjectHead(objectName, metadata.getContentLength(), metadata.getContentType());
+            Date lastModified = metadata.getLastModified();
+            return new ObjectHead(objectName, metadata.getContentLength(), metadata.getContentType(),
+                    metadata.getETag(), lastModified == null ? null : lastModified.toInstant());
         } catch (RuntimeException e) {
             log.debug("Could not read object metadata", e);
             return null;

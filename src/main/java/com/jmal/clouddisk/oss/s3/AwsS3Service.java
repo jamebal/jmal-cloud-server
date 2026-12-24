@@ -225,7 +225,8 @@ public class AwsS3Service implements IOssService {
     public ObjectHead headObject(String objectName) {
         try {
             HeadObjectResponse metadata = s3Client.headObject(HeadObjectRequest.builder().bucket(bucketName).key(objectName).build());
-            return new ObjectHead(objectName, metadata.contentLength(), metadata.contentType());
+            return new ObjectHead(objectName, metadata.contentLength(), metadata.contentType(),
+                    metadata.eTag(), metadata.lastModified());
         } catch (RuntimeException e) {
             log.debug("Could not read object metadata", e);
             return null;

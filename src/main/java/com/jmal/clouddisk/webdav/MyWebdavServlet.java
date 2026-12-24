@@ -11,6 +11,7 @@ import com.jmal.clouddisk.oss.OssConfigService;
 import com.jmal.clouddisk.oss.OssInputStream;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.webdav.resource.FileResourceSet;
+import com.jmal.clouddisk.webdav.resource.OssFileResource;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletRequest;
@@ -93,7 +94,13 @@ public class MyWebdavServlet extends WebdavServlet {
             String objectName = path.substring(ossPath.length() + 1);
             AbstractOssObject rangeObject = ossService.getAbstractOssObject(objectName, rangeStart, rangeEnd);
             try {
-                super.copy(rangeObject.getInputStream(), outStream);
+                InputStream stream = resource instanceof OssFileResource ossResource
+                        ? ossResource.openStream(rangeObject) : rangeObject.getInputStream();
+                if (stream != null) {
+                    super.copy(stream, outStream);
+                } else {
+                    throw new IOException("Could not open the OSS range");
+                }
             } finally {
                 closeOssObjectQuietly(rangeObject);
             }
@@ -139,6 +146,9 @@ public class MyWebdavServlet extends WebdavServlet {
     }
 
     private void closeOssObjectQuietly(AbstractOssObject ossObject) {
+        if (ossObject == null) {
+            return;
+        }
         try {
             ossObject.closeObject();
         } catch (IOException e) {

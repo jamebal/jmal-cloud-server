@@ -6,6 +6,7 @@ import org.springframework.data.domain.Page;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -27,7 +28,12 @@ public interface IOssService {
     /** Fresh metadata without opening a body stream. */
     ObjectHead headObject(String objectName);
 
-    record ObjectHead(String key, long length, String contentType) {}
+    /** The provider ETag and last-modified time may be absent. */
+    record ObjectHead(String key, long length, String contentType, String etag, Instant lastModified) {
+        public ObjectHead(String key, long length, String contentType) {
+            this(key, length, contentType, null, null);
+        }
+    }
 
     /** Only providers that can sign a fixed octet-stream attachment on a vetted, external REST endpoint opt in. */
     default URI presignBrowserAttachment(String objectName, String filename) {

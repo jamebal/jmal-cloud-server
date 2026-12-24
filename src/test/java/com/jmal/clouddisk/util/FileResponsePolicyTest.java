@@ -27,6 +27,16 @@ class FileResponsePolicyTest {
 
     @TempDir Path tempDir;
 
+    @Test
+    void explicitTextRequiresAnAllowlistedTextMapping() {
+        assertTrue(FileResponsePolicy.isExplicitText("proxy.SgMoDuLe"));
+        assertTrue(FileResponsePolicy.isExplicitText("captions.vtt"));
+        assertFalse(FileResponsePolicy.isExplicitText("index.html"));
+        assertFalse(FileResponsePolicy.isExplicitText("image.png"));
+        assertFalse(FileResponsePolicy.isExplicitText("README"));
+        assertFalse(FileResponsePolicy.isExplicitText(null));
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("textFixtures")
     void textFilesStayInlineWithLocalUploadMetadata(TextFixture fixture) throws IOException {

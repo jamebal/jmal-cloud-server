@@ -12,15 +12,16 @@ public class HashUtil {
     private static final HashFunction SHA256 = Hashing.sha256();
 
     /**
-     * 轻量级文件 ETag（零文件 I/O）
+     * 基于文件大小和修改时间的 ETag
      */
     public static String fileEtag(File file) {
         if (file == null || !file.isFile()) {
             return "";
         }
-        long size = file.length();
-        long lastModified = file.lastModified();
+        return fileEtag(file.length(), file.lastModified());
+    }
 
+    public static String fileEtag(long size, long lastModified) {
         // 将两个 long 转为 16 字节数组
         byte[] bytes = ByteBuffer
                 .allocate(16)
