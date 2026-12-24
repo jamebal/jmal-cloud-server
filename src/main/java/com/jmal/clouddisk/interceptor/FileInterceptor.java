@@ -5,6 +5,7 @@ import cn.hutool.core.net.URLDecoder;
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
 import com.jmal.clouddisk.config.FileProperties;
+import com.jmal.clouddisk.config.WebConfig;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.media.ImageMagickProcessor;
 import com.jmal.clouddisk.model.file.FileDocument;
@@ -31,6 +32,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.regex.Pattern;
 
 /**
  * @author jmal
@@ -75,7 +77,11 @@ public class FileInterceptor implements HandlerInterceptor {
      */
     private static final int MIN_COUNT = 3;
 
+    private static final Pattern ROOT_LOGO_PATH = Pattern.compile(WebConfig.API_FILE_PREFIX + Constants.LOGO_NAME_PREFIX
+            + "[0-9]+\\.(?i:avif|bmp|gif|ico|jpe?g|png|svg|webp)");
+
     public static final String LOCAL_FILE = FileInterceptor.class.getName() + ".localFile";
+    public static final String PUBLIC_LOGO = FileInterceptor.class.getName() + ".publicLogo";
 
     private static final String VALIDATED_PATH = FileInterceptor.class.getName() + ".path";
 
@@ -108,15 +114,15 @@ public class FileInterceptor implements HandlerInterceptor {
         }
         // 鉴权和本地读取必须使用同一份已校验路径，包括内部转发。
         request.setAttribute(VALIDATED_PATH, validatedPath);
+        String operation = request.getParameter(OPERATION);
+        boolean original = operation == null || operation.isBlank() || PREVIEW.equals(operation) || DOWNLOAD.equals(operation);
         if (!internalValid(request, response)) {
-            if (fileAuthError(request, response)) {
+            if (fileAuthError(request, response, original)) {
                 response.setStatus(HttpServletResponse.SC_FORBIDDEN);
                 return false;
             }
         }
         Path relativePath = validatedPath.subpath(MIN_COUNT - 1, validatedPath.getNameCount());
-        String operation = request.getParameter(OPERATION);
-        boolean original = operation == null || operation.isBlank() || PREVIEW.equals(operation) || DOWNLOAD.equals(operation);
         String ossPath = null;
         boolean upload = "api".equals(validatedPath.getName(0).toString()) && "file".equals(validatedPath.getName(1).toString());
         if (upload || !original) {
@@ -195,7 +201,7 @@ public class FileInterceptor implements HandlerInterceptor {
      * 判断当前uri所属的文件是否为该分享的文件或其子文件
      * @return true 鉴权失败，false 鉴权成功
      */
-    private boolean fileAuthError(HttpServletRequest request, HttpServletResponse response) {
+    private boolean fileAuthError(HttpServletRequest request, HttpServletResponse response, boolean original) {
         String path = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
         request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, URLDecoder.decodeForPath(path, StandardCharsets.UTF_8));
         Path uriPath = (Path) request.getAttribute(VALIDATED_PATH);
@@ -207,6 +213,11 @@ public class FileInterceptor implements HandlerInterceptor {
         if (!CharSequenceUtil.isBlank(shareKey)) {
             return validShareFile(request, uriPath, shareKey);
         } else {
+            if (original && (HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod()))
+                    && ROOT_LOGO_PATH.matcher(request.getRequestURI()).matches()) {
+                request.setAttribute(PUBLIC_LOGO, true);
+                return false;
+            }
             String username = authInterceptor.getUserNameByHeader(request, response);
             if (!CharSequenceUtil.isBlank(username)) {
                 authInterceptor.setAuthorities(username);
@@ -214,9 +225,6 @@ public class FileInterceptor implements HandlerInterceptor {
             int nameCount = uriPath.getNameCount();
             if (nameCount < MIN_COUNT) {
                 return true;
-            }
-            if (nameCount == MIN_COUNT && path.startsWith(Constants.LOGO_NAME_PREFIX)) {
-                return false;
             }
             if (!CharSequenceUtil.isBlank(username) && username.equals(uriPath.getName(MIN_COUNT - 1).toString())) {
                 return false;

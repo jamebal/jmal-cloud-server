@@ -99,9 +99,20 @@ class FileControllerAccessTest {
             assertDoesNotThrow(() -> invoke(endpoint));
         } else {
             CommonException exception = assertThrows(CommonException.class, () -> invoke(endpoint));
-            assertEquals((scenario.equals("missing") ? ExceptionType.FILE_NOT_FIND : ExceptionType.ACCESS_FORBIDDEN).getCode(), exception.getCode());
+            assertEquals((scenario.equals("missing") && !endpoint.equals("info")
+                    ? ExceptionType.FILE_NOT_FIND : ExceptionType.ACCESS_FORBIDDEN).getCode(), exception.getCode());
             verifyNoInteractions(files, oss);
         }
+    }
+
+    @Test
+    void publicFileInfoDoesNotRevealAnIndependentShareExtractionCode() {
+        document.setIsPublic(true);
+        document.setExtractionCode("private-code");
+        assertNull(controller.getFileById(document.getId()).getData().getExtractionCode());
+        assertEquals("private-code", document.getExtractionCode());
+        when(login.getUserId()).thenReturn(document.getUserId());
+        assertEquals("private-code", controller.getFileById(document.getId()).getData().getExtractionCode());
     }
 
     private void invoke(String endpoint) {

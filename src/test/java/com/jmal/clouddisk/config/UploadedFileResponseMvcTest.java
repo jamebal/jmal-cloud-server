@@ -2,6 +2,7 @@ package com.jmal.clouddisk.config;
 
 import com.jmal.clouddisk.controller.FileViewController;
 import com.jmal.clouddisk.controller.rest.ShareController;
+import com.jmal.clouddisk.dao.IWebsiteSettingDAO;
 import com.jmal.clouddisk.interceptor.AuthInterceptor;
 import com.jmal.clouddisk.interceptor.DirectFileInterceptor;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
@@ -17,6 +18,7 @@ import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.DirectLinkService;
 import com.jmal.clouddisk.service.impl.FileServiceImpl;
 import com.jmal.clouddisk.service.impl.RoleService;
+import com.jmal.clouddisk.service.impl.SettingService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
 import com.jmal.clouddisk.util.FileResponsePolicy;
 import jakarta.servlet.DispatcherType;
@@ -33,6 +35,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.junit.jupiter.web.SpringJUnitWebConfig;
 import org.springframework.test.web.servlet.MockMvc;
@@ -43,6 +46,7 @@ import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -68,9 +72,11 @@ class UploadedFileResponseMvcTest {
     private static final String FIXTURE = "fixture bytes\n";
     private static final byte[] PNG = Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jG1sAAAAASUVORK5CYII=");
+    private static final String SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"><rect width=\"1\" height=\"1\"/></svg>";
 
     @TempDir static Path tempDir;
     @Autowired WebApplicationContext context;
+    @Autowired FileProperties fileProperties;
     @Autowired FileServiceImpl files;
     @Autowired CommonFileService common;
     @Autowired IUserService users;
@@ -233,6 +239,76 @@ class UploadedFileResponseMvcTest {
         protectedResponse(mvc.perform(get(BASE + original.getName()).param("o", "thumbnail")))
                 .andExpect(status().isOk()).andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
                 .andExpect(content().string(FIXTURE));
+    }
+
+    @Test
+    void uploadedRootLogoIsReadableAnonymously() throws Exception {
+        String url = uploadLogo("logo.PNG", MediaType.IMAGE_PNG_VALUE, PNG);
+
+        protectedResponse(mvc.perform(get(url)).andExpect(status().isOk()))
+                .andExpect(content().contentType(MediaType.IMAGE_PNG)).andExpect(content().bytes(PNG))
+                .andExpect(header().doesNotExist(HttpHeaders.CONTENT_DISPOSITION));
+        protectedResponse(mvc.perform(head(url).param("o", "preview"))).andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_PNG)).andExpect(content().string(""));
+    }
+
+    @Test
+    void uploadedRootSvgLogoIsDisplayedAnonymouslyWithRestrictedCsp() throws Exception {
+        String url = uploadLogo("logo.SVG", "image/svg+xml", SVG.getBytes(StandardCharsets.UTF_8));
+
+        mvc.perform(get(url)).andExpect(status().isOk()).andExpect(content().contentType("image/svg+xml"))
+                .andExpect(content().string(SVG)).andExpect(header().doesNotExist(HttpHeaders.CONTENT_DISPOSITION))
+                .andExpect(header().string("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+        mvc.perform(head(url)).andExpect(status().isOk()).andExpect(content().contentType("image/svg+xml"))
+                .andExpect(content().string(""));
+        protectedResponse(mvc.perform(get(url).param("o", "download"))).andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
+                .andExpect(result -> assertDownload(url.substring("/api/file/".length()),
+                        result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
+    }
+
+    @Test
+    void anonymousLogoReadIsLimitedToRootImages() throws Exception {
+        String name = "logo-1790000000001.svg";
+        FileDocument nested = fixture(name, "image/svg+xml");
+        nested.setIsPublic(false);
+        Files.writeString(tempDir.resolve("logo-private.svg"), SVG);
+        Files.writeString(tempDir.resolve("logo-1790000000001.txt"), FIXTURE);
+        Path legacy = Files.createDirectories(tempDir.resolve("frontend/api/files"));
+        Files.writeString(legacy.resolve(name), SVG);
+
+        for (String denied : new String[]{BASE + name, "/api/file/logo-private.svg",
+                "/api/file/logo-1790000000001.txt", "/api/files/" + name}) {
+            mvc.perform(get(denied)).andExpect(status().isForbidden()).andExpect(content().string(""));
+        }
+
+        nested.setIsPublic(true);
+        protectedResponse(mvc.perform(get(BASE + name))).andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
+                .andExpect(result -> assertDownload(name, result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)));
+    }
+
+    @Test
+    void rootLogoReadUsesValidatedLocalFile() throws Exception {
+        String url = uploadLogo("logo.svg", "image/svg+xml", SVG.getBytes(StandardCharsets.UTF_8));
+        String name = url.substring("/api/file/".length());
+        mvc.perform(get(URI.create(BASE + "%2e%2e/" + name))).andExpect(status().isBadRequest())
+                .andExpect(content().string(""));
+        mvc.perform(post(url)).andExpect(status().isForbidden());
+        mvc.perform(get(url).param("o", "webp")).andExpect(status().isForbidden());
+
+        Path target = Files.writeString(tempDir.resolve("test-owner/linked-logo.svg"), SVG);
+        String link = "logo-1790000000002.svg";
+        Files.createSymbolicLink(tempDir.resolve(link), target);
+        mvc.perform(get("/api/file/" + link)).andExpect(status().isNotFound()).andExpect(content().string(""));
+    }
+
+    private String uploadLogo(String filename, String contentType, byte[] bytes) {
+        SettingService settings = new SettingService(fileProperties, mock(IWebsiteSettingDAO.class),
+                null, null, null, null, null, null, null, null, null);
+        return "/api/file/" + settings.uploadLogo(new MockMultipartFile("file", filename, contentType, bytes)).getData();
     }
 
     @Test

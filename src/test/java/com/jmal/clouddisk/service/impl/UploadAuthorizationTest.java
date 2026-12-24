@@ -70,7 +70,7 @@ class UploadAuthorizationTest {
         request = new MockHttpServletRequest();
         request.addHeader(Constants.SHARE_ID, "share-id");
         request.addHeader(Constants.SHARE_TOKEN, "verified-token");
-        when(common.getFileDocumentById("shared-root", true)).thenReturn(folder("alice-id", "/", "dest"));
+        when(common.getFileDocumentById("shared-root", true)).thenReturn(folder("shared-root", "alice-id", "/", "dest"));
         Files.createDirectories(root.resolve("alice/dest/sub"));
     }
 
@@ -98,7 +98,7 @@ class UploadAuthorizationTest {
     void foreignFolderIdAndUploadMetadataDoNotProveAMount() {
         when(login.getUserId()).thenReturn("bob-id");
         when(login.getUsername()).thenReturn("bob");
-        FileDocument folder = folder("alice-id", "/", "dest");
+        FileDocument folder = folder("shared-root", "alice-id", "/", "dest");
         folder.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
         folder.setShareId("share-id");
         when(common.getFileDocumentById("shared-root", true)).thenReturn(folder);
@@ -112,7 +112,7 @@ class UploadAuthorizationTest {
 
     @Test
     void validUploadShareCanResumeAndMergeWithinAnAuthorizedChild() throws IOException {
-        when(common.getFileDocumentById("child", true)).thenReturn(folder("alice-id", "/dest/", "sub"));
+        when(common.getFileDocumentById("child", true)).thenReturn(folder("child", "alice-id", "/dest/", "sub"));
         UploadApiParamDTO upload = requestUpload("abc");
         upload.setFileId("child");
         upload.setFolder("ignored-client-mount");
@@ -134,9 +134,9 @@ class UploadAuthorizationTest {
 
     @Test
     void shareCannotChooseSiblingForeignMountOrUnsafeFilename() throws IOException {
-        when(common.getFileDocumentById("sibling", true)).thenReturn(folder("alice-id", "/", "dest-other"));
-        when(common.getFileDocumentById("foreign", true)).thenReturn(folder("bob-id", "/dest/", "sub"));
-        FileDocument mount = folder("alice-id", "/dest/", "mount");
+        when(common.getFileDocumentById("sibling", true)).thenReturn(folder("sibling", "alice-id", "/", "dest-other"));
+        when(common.getFileDocumentById("foreign", true)).thenReturn(folder("foreign", "bob-id", "/dest/", "sub"));
+        FileDocument mount = folder("mount", "alice-id", "/dest/", "mount");
         mount.setMountFileId("foreign");
         when(common.getFileDocumentById("mount", true)).thenReturn(mount);
         UploadApiParamDTO upload = requestUpload("abc");
@@ -166,7 +166,7 @@ class UploadAuthorizationTest {
     @Test
     void shareRequiresExplicitUploadPermissionEvenIfRequestAndFolderHaveIt() {
         share.setOperationPermissionList(List.of(OperationPermission.DOWNLOAD));
-        FileDocument folder = folder("alice-id", "/", "dest");
+        FileDocument folder = folder("shared-root", "alice-id", "/", "dest");
         folder.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
         when(common.getFileDocumentById("shared-root", true)).thenReturn(folder);
         UploadApiParamDTO upload = requestUpload("abc");
@@ -208,8 +208,9 @@ class UploadAuthorizationTest {
         return new MockMultipartFile("file", data.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static FileDocument folder(String owner, String path, String name) {
+    private static FileDocument folder(String id, String owner, String path, String name) {
         FileDocument folder = new FileDocument();
+        folder.setId(id);
         folder.setUserId(owner);
         folder.setPath(path);
         folder.setName(name);

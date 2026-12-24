@@ -19,7 +19,6 @@ import com.jmal.clouddisk.dao.IShareDAO;
 import com.jmal.clouddisk.dao.ITrashDAO;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
-import com.jmal.clouddisk.interceptor.AuthInterceptor;
 import com.jmal.clouddisk.interceptor.ShareFileInterceptor;
 import com.jmal.clouddisk.lucene.LuceneIndexQueueEvent;
 import com.jmal.clouddisk.lucene.LuceneService;
@@ -53,6 +52,7 @@ import com.jmal.clouddisk.oss.web.WebOssCopyFileService;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.CompressUtils;
@@ -62,8 +62,6 @@ import com.jmal.clouddisk.util.FileNameUtils;
 import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
-import com.jmal.clouddisk.util.ShortSignedIdUtil;
-import com.jmal.clouddisk.util.TimeUntils;
 import com.jmal.clouddisk.util.UploadPaths;
 import com.jmal.clouddisk.webdav.MyWebdavServlet;
 import io.reactivex.rxjava3.core.Completable;
@@ -104,6 +102,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -111,6 +110,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Map;
@@ -179,48 +179,12 @@ public class FileServiceImpl implements IFileService {
     @Override
     public ResponseResult<Object> listFiles(UploadApiParamDTO upload) throws CommonException {
         ResponseResult<Object> result = ResultUtil.genResult();
-        Path path = Paths.get(upload.getUsername(), upload.getCurrentDirectory());
-        String ossPath = CaffeineUtil.getOssPath(path);
-        if (ossPath != null) {
+        Path path = UploadPaths.userPath(upload.getUsername(), UploadPaths.directory(upload.getCurrentDirectory()));
+        if (UploadPaths.ossPath(path) != null) {
             return webOssService.searchFileAndOpenOssFolder(path, upload);
         }
         String currentDirectory = commonFileService.getUserDirectory(upload.getCurrentDirectory());
-
-        if (!CharSequenceUtil.isBlank(upload.getFolder()) && checkMountParam(upload, currentDirectory)) {
-            return listFiles(upload);
-        }
-
         return getFileIntroVOResult(upload, currentDirectory, result);
-    }
-
-    /**
-     * 查看是否有挂载文件
-     *
-     * @param upload           上传参数
-     * @param currentDirectory 当前目录
-     * @return 是否有挂载文件
-     */
-    private boolean checkMountParam(UploadApiParamDTO upload, String currentDirectory) {
-        if (!CharSequenceUtil.isBlank(currentDirectory)) {
-            Path currentDirectoryPath = Paths.get(currentDirectory);
-            if (currentDirectoryPath.getFileName() == null) {
-                return false;
-            }
-            String fileId = upload.getFolder();
-            FileDocument fileDocument = commonFileService.getById(fileId);
-            if (fileDocument != null) {
-                upload.setUserId(fileDocument.getUserId());
-                Map<String, Object> props = new HashMap<>(2);
-                String username = userService.getUserNameById(fileDocument.getUserId());
-                props.put("fileUsername", username);
-                upload.setProps(props);
-                upload.setUsername(username);
-                upload.setCurrentDirectory(fileDocument.getPath() + fileDocument.getName());
-                upload.setFolder(null);
-                return true;
-            }
-        }
-        return false;
     }
 
     @Override
@@ -254,40 +218,60 @@ public class FileServiceImpl implements IFileService {
     }
 
     @Override
-    public ResponseResult<Object> searchFileAndOpenDir(UploadApiParamDTO upload, String id, String folder)
-            throws CommonException {
-        ResponseResult<Object> result = ResultUtil.genResult();
+    public ResponseResult<Object> searchFileAndOpenDir(UploadApiParamDTO upload, String id, String folder) {
+        setTransferCaller(upload);
+        String token = currentShareToken();
+        FileDocument file = requireFile(id, token, true);
+        if (Boolean.TRUE.equals(file.getIsFolder())) {
+            return openAuthorizedDirectory(upload, file);
+        }
+        Path parent = UploadPaths.directory(file.getPath());
+        if (!ShareAccess.isOwner(userLoginHolder.getUserId(), file.getUserId())) {
+            FileDocument directory = findParentFolder(file, parent);
+            checkFilePermission(directory, token);
+            return openAuthorizedDirectory(upload, directory);
+        }
+        String username = storageUsername(file);
+        setDirectoryScope(upload, file.getUserId(), username, parent);
+        return openDirectory(upload, UploadPaths.userPath(username, parent));
+    }
 
-        setMountAttributes(upload, id, folder);
+    @Override
+    public ResponseResult<Object> openAuthorizedDirectory(UploadApiParamDTO upload, FileDocument directory) {
+        setDirectoryScope(upload, directory);
+        return openDirectory(upload, folderStoragePath(upload.getUsername(), directory));
+    }
 
-        // 判断是否为ossPath
-        Path path = Paths.get(upload.getUsername(), upload.getCurrentDirectory());
-        String ossPath = CaffeineUtil.getOssPath(path);
-        if (ossPath != null) {
+    private ResponseResult<Object> openDirectory(UploadApiParamDTO upload, Path path) {
+        if (UploadPaths.ossPath(path) != null) {
             return webOssService.searchFileAndOpenOssFolder(path, upload);
         }
-        FileBaseDTO fileDocument = fileDAO.findFileBaseDTOById(id);
-        if (fileDocument == null) {
-            return ResultUtil.error(ExceptionType.FILE_NOT_FIND);
-        }
-        if (!fileDocument.getUserId().equals(userLoginHolder.getUserId())) {
-            Map<String, Object> props = new HashMap<>(2);
-            String username = userService.getUserNameById(fileDocument.getUserId());
-            props.put("fileUsername", username);
-            result.setProps(props);
-        }
-        String currentDirectory = commonFileService.getUserDirectory(fileDocument.getPath() + fileDocument.getName());
+        return getFileIntroVOResult(upload, upload.getCurrentDirectory(), ResultUtil.genResult());
+    }
 
-        // 判断是否为ossPath
-        path = Paths.get(upload.getUsername(), currentDirectory);
-        ossPath = CaffeineUtil.getOssPath(path);
-        if (ossPath != null) {
-            return webOssService.searchFileAndOpenOssFolder(path, upload);
+    private void setDirectoryScope(UploadApiParamDTO upload, FileDocument directory) {
+        if (!Boolean.TRUE.equals(directory.getIsFolder())) {
+            throw new CommonException(ExceptionType.DIR_NOT_FIND);
         }
+        setDirectoryScope(upload, directory.getUserId(), storageUsername(directory), UploadPaths.documentFolder(directory));
+    }
 
+    private void setDirectoryScope(UploadApiParamDTO upload, String userId, String username, Path directory) {
+        upload.setUserId(userId);
+        upload.setUsername(username);
+        upload.setCurrentDirectory(commonFileService.getUserDirectory(File.separator + directory));
+        upload.setFolder(null);
         upload.setQueryFileType(Constants.PATH_FIELD);
-        upload.setUserId(fileDocument.getUserId());
-        return getFileIntroVOResult(upload, currentDirectory, result);
+        upload.setIsTrash(false);
+        upload.setProps(Map.of("fileUsername", username));
+    }
+
+    private static Path folderStoragePath(String username, FileDocument folder) {
+        Path expected = UploadPaths.documentFolder(folder);
+        if (folder.getOssFolder() != null && !expected.equals(UploadPaths.directory(folder.getOssFolder()))) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return UploadPaths.userPath(username, expected);
     }
 
     private ResponseResult<Object> getFileIntroVOResult(UploadApiParamDTO upload, String currentDirectory,
@@ -301,29 +285,6 @@ public class FileServiceImpl implements IFileService {
             result.setProps(upload.getProps());
         }
         return result;
-    }
-
-    /**
-     * 设置挂载属性
-     */
-    private static void setMountAttributes(UploadApiParamDTO upload, String id, String folder) {
-        if (CharSequenceUtil.isNotBlank(folder)) {
-            Path path = Paths.get(folder);
-            String username = path.subpath(0, 1).toString();
-            String ossPath = CaffeineUtil.getOssPath(Paths.get(id));
-            if (ossPath != null) {
-                upload.setCurrentDirectory(path.subpath(1, path.getNameCount()).toString());
-            }
-            upload.setUsername(username);
-        }
-    }
-
-    private FileDocument getOriginalFileDocumentById(String fileId) {
-        FileDocument fileDocument = commonFileService.getFileDocumentById(fileId, true);
-        if (fileDocument != null && fileDocument.getMountFileId() != null) {
-            fileDocument = commonFileService.getFileDocumentById(fileDocument.getMountFileId(), true);
-        }
-        return fileDocument;
     }
 
     /**
@@ -354,41 +315,30 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> queryFileTree(UploadApiParamDTO upload, String fileId) {
-        // 设置是否只显示文件夹
+        setTransferCaller(upload);
         upload.setJustShowFolder(true);
-        if (!CharSequenceUtil.isBlank(fileId) && !BooleanUtil.isTrue(upload.getHideMountFile())) {
-            Path path = Paths.get(fileId);
-            String ossPath = CaffeineUtil.getOssPath(path);
-            if (ossPath != null) {
+        upload.setFolder(null);
+        upload.setQueryFileType(Constants.PATH_FIELD);
+        upload.setCurrentDirectory(commonFileService.getUserDirectory(null));
+        boolean hideMounts = BooleanUtil.isTrue(upload.getHideMountFile());
+        if (CharSequenceUtil.isNotBlank(fileId) && !Constants.REGION_DEFAULT.equals(fileId)) {
+            FileDocument directory = requireFile(fileId, currentShareToken(), !hideMounts);
+            if (hideMounts && directory.getMountFileId() != null) {
+                return ResultUtil.success(List.of());
+            }
+            setDirectoryScope(upload, directory);
+            Path path = folderStoragePath(upload.getUsername(), directory);
+            if (UploadPaths.ossPath(path) != null) {
+                if (hideMounts) {
+                    return ResultUtil.success(List.of());
+                }
                 return webOssService.searchFileAndOpenOssFolder(path, upload);
             }
         }
-
-        String currentDirectory = commonFileService.getUserDirectory(null);
-        if (!CharSequenceUtil.isBlank(fileId)) {
-            FileDocument fileDocument = commonFileService.getById(fileId);
-            if (fileDocument != null) {
-                if (fileDocument.getOssFolder() != null && !BooleanUtil.isTrue(upload.getHideMountFile())) {
-                    Path path = Paths.get(upload.getUsername(), fileDocument.getOssFolder());
-                    String ossPath = CaffeineUtil.getOssPath(path);
-                    if (ossPath != null) {
-                        return webOssService.searchFileAndOpenOssFolder(path, upload);
-                    }
-                }
-                if (!fileDocument.getUserId().equals(userLoginHolder.getUserId())) {
-                    upload.setUserId(fileDocument.getUserId());
-                    upload.setUsername(userService.getUserNameById(fileDocument.getUserId()));
-                }
-                currentDirectory = commonFileService.getUserDirectory(fileDocument.getPath() + fileDocument.getName());
-            }
-        }
-        upload.setCurrentDirectory(currentDirectory);
-        List<FileBaseMountDTO> list = fileQueryDAO.getDirDocuments(upload);
-        // 按文件名排序
-        list.sort((f1, f2) -> FileSortService.compareByFileName(new FileBase(f1), new FileBase(f2)));
-        if (BooleanUtil.isTrue(upload.getHideMountFile())) {
-            list = list.stream().filter(fileDocument -> fileDocument.getMountFileId() == null).toList();
-        }
+        List<FileBaseMountDTO> list = fileQueryDAO.getDirDocuments(upload).stream()
+                .filter(file -> !hideMounts || file.getMountFileId() == null)
+                .sorted((first, second) -> FileSortService.compareByFileName(new FileBase(first), new FileBase(second)))
+                .toList();
         return ResultUtil.success(list);
     }
 
@@ -669,47 +619,38 @@ public class FileServiceImpl implements IFileService {
     @Override
     public void publicPackageDownload(HttpServletRequest request, HttpServletResponse response,
             List<FileDocument> files) {
+        List<Path> paths = packagePaths(files);
+        String filename = files.size() == 1 ? files.getFirst().getName() : "download";
+        writePackage(request, response, filename, paths);
+    }
+
+    private List<Path> packagePaths(List<FileDocument> files) {
         try {
             Path storage = Path.of(fileProperties.getRootDir()).toRealPath();
             List<Path> paths = new ArrayList<>(files.size());
             for (FileDocument file : files) {
-                if (file.getOssFolder() != null || CaffeineUtil.getOssPath(Path.of(file.getId())) != null) {
+                Path relative = UploadPaths.userPath(storageUsername(file), UploadPaths.documentFolder(file));
+                if (file.getOssFolder() != null || ossRoute(file.getId()) != null || UploadPaths.ossPath(relative) != null) {
                     throw new CommonException(ExceptionType.WARNING.getCode(), "暂不支持打包下载");
                 }
-                String username = userService.getUserNameById(file.getUserId());
-                Path relative = UploadPaths.userPath(username, UploadPaths.documentFolder(file));
                 Path path = UploadPaths.local(storage, relative, Boolean.TRUE.equals(file.getIsFolder()));
                 if (UploadPaths.attributes(path) == null) {
                     throw new CommonException(ExceptionType.FILE_NOT_FIND);
                 }
                 paths.add(path);
             }
-            String filename = files.size() == 1 ? files.getFirst().getName() : "download";
-            writePackage(request, response, filename, paths);
+            return paths;
         } catch (IOException e) {
-            log.error("Failed to prepare share download", e);
+            log.error("Failed to prepare download", e);
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
     }
 
     @Override
     public void packageDownload(HttpServletRequest request, HttpServletResponse response, List<String> fileIdList) {
-        String username = request.getParameter(AuthInterceptor.NAME_HEADER);
-        packageDownload(request, response, fileIdList, username);
-    }
-
-    public void packageDownload(HttpServletRequest request, HttpServletResponse response, List<String> fileIdList,
-            String username) {
-        String filename = getFileInfoBeforeDownload(fileIdList, username);
-        if (filename == null) {
-            return;
-        }
-        List<FileBaseDTO> fileDocuments = fileDAO.findAllFileBaseDTOByIdIn(fileIdList);
-        List<Path> selectFileList = fileDocuments.stream().map(fileDoc -> {
-            String fileUsername = userService.getUserNameById(fileDoc.getUserId());
-            return Paths.get(fileProperties.getRootDir(), fileUsername, fileDoc.getPath(), fileDoc.getName());
-        }).toList();
-        writePackage(request, response, filename, selectFileList);
+        List<FileDocument> files = requireFiles(fileIdList, false, ShareFileInterceptor.requestShareToken(request),
+                OperationPermission.DOWNLOAD);
+        publicPackageDownload(request, response, files);
     }
 
     private void writePackage(HttpServletRequest request, HttpServletResponse response, String filename, List<Path> paths) {
@@ -748,72 +689,46 @@ public class FileServiceImpl implements IFileService {
         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment;filename=\"" + downloadName + "\"");
     }
 
-    /**
-     * 打包下载之前要干的事
-     *
-     * @param fileIds  fileIds
-     * @param username username
-     */
-    private String getFileInfoBeforeDownload(List<String> fileIds, String username) throws CommonException {
-        String fileId = fileIds.getFirst();
-        // 判断是否为ossPath
-        Path path = Paths.get(fileId);
-        String ossPath = CaffeineUtil.getOssPath(path);
-        if (ossPath != null) {
-            throw new CommonException(ExceptionType.WARNING.getCode(), "暂不支持打包下载");
-        }
-        FileBaseDTO fileDocument = fileDAO.findFileBaseDTOById(fileId);
-        if (fileDocument == null) {
-            return null;
-        }
-        int size = fileIds.size();
-        if (size > 0) {
-            String currentDirectory = commonFileService.getUserDirectory(fileDocument.getPath());
-            String startPath = File.separator + username + currentDirectory;
-            String filename = fileDocument.getName();
-            if (size > 1) {
-                filename = "download";
-            }
-            String filePath = startPath + filename;
-            if (size == 1 && !fileDocument.getIsFolder()) {
-                // 单个文件
-                fileDocument.setPath(filePath);
-            } else {
-                fileDocument.setName(filename);
-            }
-            return fileDocument.getName();
-        }
-        return fileDocument.getName();
-    }
-
     @Override
     public ResponseResult<Object> rename(String newFileName, String username, String id, String folder) {
-        // 判断是否为ossPath
-        List<OperationPermission> operationPermissionList = null;
-        if (CharSequenceUtil.isNotBlank(folder)) {
-            FileDocument fileDocument = commonFileService.getById(folder);
-            String userId = fileDocument.getUserId();
-            username = userService.getUserNameById(userId);
-            operationPermissionList = fileDocument.getOperationPermissionList();
+        UploadPaths.segment(newFileName);
+        String token = currentShareToken();
+        FileDocument file = requireFile(id, token, false, OperationPermission.PUT);
+        String storageUser = storageUsername(file);
+        String resourceId = file.getId();
+        String ossPath = ossRoute(resourceId);
+        if (file.getOssFolder() != null || (ossPath != null && rawOssPath(resourceId).getNameCount() == 2)) {
+            throw new CommonException(ExceptionType.LOCKED_RESOURCES.getCode(), "请在oss管理中修改目录名称");
         }
-        commonFileService.checkPermissionUsername(username, operationPermissionList, OperationPermission.PUT);
-        String finalUsername = username;
+        boolean owner = ShareAccess.isOwner(userLoginHolder.getUserId(), file.getUserId());
+        FileDocument destination = null;
+        if (!owner) {
+            if (ossPath == null) {
+                destination = fileDAO.findByUserIdAndPathAndName(file.getUserId(), file.getPath(), newFileName);
+            } else {
+                Path destinationPath = rawOssPath(resourceId).resolveSibling(newFileName);
+                String destinationId = destinationPath + (Boolean.TRUE.equals(file.getIsFolder()) ? "/" : "");
+                destination = commonFileService.getById(destinationId);
+            }
+            if (destination != null) {
+                checkFilePermission(destination, token, OperationPermission.PUT);
+            }
+        }
+        boolean allowReplace = owner || destination != null;
         String operator = userLoginHolder.getUsername();
         LogOperation logOperation = logService.getLogOperation();
         Completable.fromAction(() -> {
             try {
-                String ossPath = CaffeineUtil.getOssPath(Paths.get(id));
                 if (ossPath != null) {
-                    // oss 重命名
-                    webOssService.rename(ossPath, id, newFileName, operator);
+                    webOssService.rename(ossPath, resourceId, newFileName, operator);
                     return;
                 }
-                renameFile(newFileName, finalUsername, id, operator, logOperation);
+                renameFile(newFileName, storageUser, file, operator, logOperation, allowReplace);
             } catch (CommonException e) {
-                commonFileService.pushMessageOperationFileError(finalUsername,
+                commonFileService.pushMessageOperationFileError(storageUser,
                         Convert.toStr(e.getMsg(), Constants.UNKNOWN_ERROR), "重命名");
             } catch (Exception e) {
-                commonFileService.pushMessageOperationFileError(finalUsername,
+                commonFileService.pushMessageOperationFileError(storageUser,
                         Convert.toStr(e.getMessage(), Constants.UNKNOWN_ERROR), "重命名");
             }
         }).subscribeOn(Schedulers.io())
@@ -823,55 +738,50 @@ public class FileServiceImpl implements IFileService {
         return ResultUtil.success();
     }
 
-    private void renameFile(String newFileName, String username, String id, String operator,
-            LogOperation logOperation) {
-        FileBaseOssPathDTO fileDocument = fileDAO.findFileBaseOssPathDTOById(id);
-        Path fromPath;
-        Path toPath;
-        if (fileDocument != null) {
-            // 判断是否为ossPath根目录
-            if (fileDocument.getOssFolder() != null) {
-                throw new CommonException(ExceptionType.LOCKED_RESOURCES.getCode(), "请在oss管理中修改目录名称");
-            }
-            if (CommonFileService.isLock(fileDocument)) {
-                throw new CommonException(ExceptionType.LOCKED_RESOURCES);
-            }
-            String currentDirectory = commonFileService.getUserDirectory(fileDocument.getPath());
-            fromPath = Paths.get(currentDirectory, fileDocument.getName());
-            toPath = Paths.get(currentDirectory, newFileName);
-            String filePath = fileProperties.getRootDir() + File.separator + username + currentDirectory;
-            File file = new File(filePath + fileDocument.getName());
-            if (Boolean.TRUE.equals(fileDocument.getIsFolder())) {
-                String searchPath = currentDirectory + fileDocument.getName();
-                String newPath = currentDirectory + newFileName;
-                List<FileBaseDTO> documentList = fileDAO.findAllByUserIdAndPathPrefix(
-                        userService.getUserIdByUserName(username), ReUtil.escape(searchPath + "/"));
-                // 修改该文件夹下的所有文件的path
-                documentList.parallelStream().forEach(rep -> {
-                    String path = rep.getPath();
-                    String newFilePath = replaceStart(path, searchPath, newPath);
-                    fileDAO.setPathById(rep.getId(), newFilePath);
-                    luceneService.pushCreateIndexQueue(rep.getId());
-                });
-            }
-            if (renameFileError(newFileName, id, filePath, file)) {
-                commonFileService.pushMessageOperationFileError(operator, "重命名失败", "重命名");
-                return;
-            }
-            String oldName = fileDocument.getName();
-            fileDocument.setName(newFileName);
-            messageService.pushMessage(operator, fileDocument, Constants.CREATE_FILE);
-
-            // 记录日志
-            logService.syncAddLogFileOperation(logOperation, username,
-                    Paths.get(fileDocument.getPath(), fileDocument.getName()).toString(),
-                    "重命名, 从\"" + oldName + "\"到\"" + newFileName + "\"");
-
-        } else {
-            commonFileService.pushMessageOperationFileError(operator, "重命名失败", "重命名");
-            return;
+    private void renameFile(String newFileName, String username, FileDocument authorized, String operator,
+            LogOperation logOperation, boolean allowReplace) throws IOException {
+        String id = authorized.getId();
+        FileBaseOssPathDTO file = fileDAO.findFileBaseOssPathDTOById(id);
+        if (file == null || !ShareAccess.isOwner(authorized.getUserId(), file.getUserId())
+                || !Objects.equals(authorized.getPath(), file.getPath()) || !Objects.equals(authorized.getName(), file.getName())
+                || !Objects.equals(authorized.getIsFolder(), file.getIsFolder()) || file.getOssFolder() != null) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
-        commonFileService.pushMessageOperationFileSuccess(fromPath.toString(), toPath.toString(), operator, "重命名");
+        if (CommonFileService.isLock(file)) {
+            throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+        }
+        boolean directory = Boolean.TRUE.equals(file.getIsFolder());
+        Path storage = Path.of(fileProperties.getRootDir()).toRealPath();
+        Path from = UploadPaths.userPath(username, UploadPaths.documentFolder(authorized));
+        Path to = from.resolveSibling(newFileName);
+        Path source = UploadPaths.local(storage, from, directory);
+        Path target = UploadPaths.local(storage, to, directory);
+        if (allowReplace) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        } else {
+            Files.move(source, target);
+        }
+
+        fileDAO.setNameAndSuffixById(newFileName, MyFileUtils.extName(newFileName), id);
+        if (directory) {
+            String parent = commonFileService.getUserDirectory(file.getPath());
+            String oldPrefix = parent + file.getName();
+            String newPrefix = parent + newFileName;
+            List<FileBaseDTO> descendants = fileDAO.findAllByUserIdAndPathPrefix(file.getUserId(),
+                    ReUtil.escape(oldPrefix + "/"));
+            descendants.forEach(descendant -> {
+                fileDAO.setPathById(descendant.getId(), replaceStart(descendant.getPath(), oldPrefix, newPrefix));
+                luceneService.pushCreateIndexQueue(descendant.getId());
+            });
+        }
+
+        String oldName = file.getName();
+        file.setName(newFileName);
+        messageService.pushMessage(operator, file, Constants.CREATE_FILE);
+        logService.syncAddLogFileOperation(logOperation, username, Paths.get(file.getPath(), newFileName).toString(),
+                "重命名, 从\"" + oldName + "\"到\"" + newFileName + "\"");
+        commonFileService.pushMessageOperationFileSuccess(from.subpath(1, from.getNameCount()).toString(),
+                to.subpath(1, to.getNameCount()).toString(), operator, "重命名");
         afterRenameFile(id, newFileName);
     }
 
@@ -897,7 +807,7 @@ public class FileServiceImpl implements IFileService {
         }
         setTransferCaller(upload);
         List<String> fromFilenameList = froms.stream()
-                .map(from -> getCopySource(upload, from, shareToken, OperationPermission.DOWNLOAD, OperationPermission.DELETE))
+                .map(from -> getCopySource(upload, from, shareToken, OperationPermission.DOWNLOAD))
                 .map(source -> source.document() == null ? Paths.get(source.id()).getFileName().toString() : source.document().getName())
                 .toList();
         FileDocument destination = getTransferDestination(upload, to, shareToken);
@@ -939,8 +849,14 @@ public class FileServiceImpl implements IFileService {
     private ResponseResult<Object> transfer(UploadApiParamDTO upload, List<String> froms, String to, String shareToken,
             boolean move) {
         setTransferCaller(upload);
-        OperationPermission permission = move ? OperationPermission.DELETE : OperationPermission.DOWNLOAD;
-        List<CopySource> sources = froms.stream().map(from -> getCopySource(upload, from, shareToken, permission)).toList();
+        if (froms == null || froms.isEmpty()) {
+            throw new CommonException(ExceptionType.MISSING_PARAMETERS);
+        }
+        OperationPermission[] sourcePermissions = move
+                ? new OperationPermission[] {OperationPermission.DOWNLOAD, OperationPermission.DELETE}
+                : new OperationPermission[] {OperationPermission.DOWNLOAD};
+        List<CopySource> sources = froms.stream()
+                .map(from -> getCopySource(upload, from, shareToken, sourcePermissions)).toList();
         FileDocument destination = getTransferDestination(upload, to, shareToken);
         String target = getTransferTarget(upload, to);
         LogOperation logOperation = logService.getLogOperation();
@@ -955,7 +871,7 @@ public class FileServiceImpl implements IFileService {
                 }
                 if (move) {
                     for (CopySource source : sources) {
-                        deleteMovedSource(source.id());
+                        deleteMovedSource(source.document() == null ? source.id() : source.document().getId());
                     }
                 }
             } catch (CommonException e) {
@@ -991,7 +907,7 @@ public class FileServiceImpl implements IFileService {
     private FileDocument getTransferDestination(UploadApiParamDTO upload, String to, String shareToken) {
         FileDocument destination = getToFileDocument(upload, to);
         if (destination != null) {
-            checkTransferPermission(upload.getUserId(), destination, shareToken, OperationPermission.UPLOAD);
+            checkFilePermission(destination, shareToken, OperationPermission.UPLOAD);
         } else {
             checkRawOssOwner(getTransferTarget(upload, to), upload.getUsername());
         }
@@ -1005,20 +921,18 @@ public class FileServiceImpl implements IFileService {
         if (CharSequenceUtil.isBlank(id)) {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
+        ossRoute(id);
         FileDocument file = commonFileService.getFileDocumentById(id, true);
         if (file == null) {
             checkRawOssOwner(id, upload.getUsername());
         } else {
-            if (file.getMountFileId() != null) {
-                if (!upload.getUserId().equals(file.getUserId())) {
-                    throw new CommonException(ExceptionType.PERMISSION_DENIED);
-                }
-                file = commonFileService.getFileDocumentById(file.getMountFileId(), true);
-                if (file == null) {
-                    throw new CommonException(ExceptionType.FILE_NOT_FIND);
-                }
+            if (!id.equals(file.getId())) {
+                throw new CommonException(ExceptionType.PERMISSION_DENIED);
             }
-            checkTransferPermission(upload.getUserId(), file, shareToken, permissions);
+            if (file.getMountFileId() != null) {
+                file = resolveMount(file);
+            }
+            checkFilePermission(file, shareToken, permissions);
         }
         return new CopySource(id, file);
     }
@@ -1027,11 +941,11 @@ public class FileServiceImpl implements IFileService {
         if (CharSequenceUtil.isBlank(id)) {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
-        String ossPath = UploadPaths.ossPath(rawOssPath(id));
+        String ossPath = ossRoute(id);
         if (ossPath == null) {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
-        if (!username.equals(WebOssCommonService.getUsernameByOssPath(ossPath))) {
+        if (!WebOssCommonService.getUsernameByOssPath(ossPath).equals(username)) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
     }
@@ -1040,23 +954,120 @@ public class FileServiceImpl implements IFileService {
         return UploadPaths.directory(FileNameUtils.decodeAndCheckPath(id));
     }
 
-    private void checkTransferPermission(String userId, FileDocument file, String shareToken, OperationPermission... permissions) {
-        if (userId.equals(file.getUserId())) {
+    private static String ossRoute(String id) {
+        Path path = rawOssPath(id);
+        String ossPath = UploadPaths.ossPath(path);
+        if (ossPath != null && !id.equals(FileNameUtils.safeDecode(id))) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return ossPath;
+    }
+
+    private FileDocument requireFile(String id, String token, boolean followMount, OperationPermission... permissions) {
+        if (CharSequenceUtil.isBlank(id)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        String ossPath = ossRoute(id);
+        FileDocument file = ossPath == null ? commonFileService.getFileDocumentById(id, true) : findOssResource(id, ossPath);
+        if (file == null || (ossPath == null && !id.equals(file.getId()))) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        if (file.getMountFileId() != null) {
+            ShareAccess.requireOwner(userLoginHolder.getUserId(), file.getUserId());
+            if (!followMount) {
+                return file;
+            }
+            file = resolveMount(file);
+        }
+        checkFilePermission(file, token, permissions);
+        return file;
+    }
+
+    private FileDocument resolveMount(FileDocument mount) {
+        ShareAccess.requireOwner(userLoginHolder.getUserId(), mount.getUserId());
+        FileDocument target = commonFileService.getFileDocumentById(mount.getMountFileId(), true);
+        if (target == null || target.getMountFileId() != null || !mount.getMountFileId().equals(target.getId())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return target;
+    }
+
+    private FileDocument findOssResource(String id, String ossPath) {
+        Path path = rawOssPath(id);
+        boolean bucket = path.getNameCount() == 2;
+        boolean folder = bucket || id.endsWith("/");
+        String canonicalId = path + (id.endsWith("/") ? "/" : "");
+        FileDocument file = commonFileService.getFileDocumentById(canonicalId, true);
+        String ossUsername = WebOssCommonService.getUsernameByOssPath(ossPath);
+        if (file != null) {
+            if (!canonicalId.equals(file.getId()) || !ossUsername.equals(storageUsername(file))
+                    || !path.subpath(1, path.getNameCount()).equals(UploadPaths.documentFolder(file))) {
+                throw new CommonException(ExceptionType.PERMISSION_DENIED);
+            }
+            return file;
+        }
+
+        String callerId = userLoginHolder.getUserId();
+        if (CharSequenceUtil.isBlank(callerId) || !ossUsername.equals(userLoginHolder.getUsername())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        if (!bucket) {
+            file = commonFileService.getById(canonicalId);
+            if (file != null && canonicalId.equals(file.getId())) {
+                ShareAccess.requireOwner(callerId, file.getUserId());
+                return file;
+            }
+            if (!folder) {
+                return null;
+            }
+            IOssService storage = OssConfigService.getOssStorageService(ossPath);
+            String objectName = WebOssService.getObjectName(path, ossPath, true);
+            if (storage == null || storage.getFileInfoListCache(objectName).isEmpty()) {
+                return null;
+            }
+        }
+
+        FileDocument directory = new FileDocument();
+        directory.setId(canonicalId);
+        directory.setName(path.getFileName().toString());
+        directory.setPath(bucket ? File.separator
+                : File.separator + path.subpath(1, path.getNameCount() - 1) + File.separator);
+        directory.setUserId(callerId);
+        directory.setIsFolder(true);
+        if (bucket) {
+            directory.setOssFolder(directory.getName());
+        }
+        return directory;
+    }
+
+    private List<FileDocument> requireFiles(List<String> ids, boolean ownerOnly, OperationPermission... permissions) {
+        return requireFiles(ids, ownerOnly, currentShareToken(), permissions);
+    }
+
+    private List<FileDocument> requireFiles(List<String> ids, boolean ownerOnly, String token, OperationPermission... permissions) {
+        if (ids == null || ids.isEmpty()) {
+            throw new CommonException(ExceptionType.MISSING_PARAMETERS);
+        }
+        return ids.stream().distinct().map(id -> {
+            FileDocument file = requireFile(id, token, false, permissions);
+            if (ownerOnly) {
+                ShareAccess.requireOwner(userLoginHolder.getUserId(), file.getUserId());
+            }
+            return file;
+        }).distinct().toList();
+    }
+
+    private void checkFilePermission(FileDocument file, String shareToken, OperationPermission... permissions) {
+        if (ShareAccess.isOwner(userLoginHolder.getUserId(), file.getUserId())) {
             return;
         }
-        // A file ID or a mount alone doesn't prove access to a private share.
-        if (BooleanUtil.isTrue(file.getIsShare()) && file.getShareId() != null
-                && file.getExpiresAt() != null && file.getExpiresAt() > System.currentTimeMillis()) {
+        if (Boolean.TRUE.equals(file.getIsShare()) && CharSequenceUtil.isNotBlank(file.getShareId())) {
             ShareDO share = shareDAO.findById(file.getShareId());
-            if (share != null && file.getUserId() != null && file.getUserId().equals(share.getUserId())
-                    && (share.getExpireDate() == null || share.getExpireDate().isAfter(LocalDateTime.now(TimeUntils.ZONE_ID)))
-                    && share.getOperationPermissionList() != null
-                    && Arrays.stream(permissions).anyMatch(share.getOperationPermissionList()::contains)) {
-                if (Boolean.FALSE.equals(share.getIsPrivacy())) {
-                    return;
-                }
-                var verification = ShortSignedIdUtil.verifyToken(shareToken, share.getExtractionCode());
-                if (verification.isValid() && file.getShareId().equals(verification.getKey())) {
+            if (ShareAccess.isActive(share) && CharSequenceUtil.isNotBlank(share.getFileId())
+                    && file.getShareId().equals(share.getId())) {
+                FileDocument root = share.getFileId().equals(file.getId()) ? file
+                        : commonFileService.getFileDocumentById(share.getFileId(), true);
+                if (new ShareAccess(share, root).permits(file, shareToken, permissions)) {
                     return;
                 }
             }
@@ -1156,11 +1167,12 @@ public class FileServiceImpl implements IFileService {
     }
 
     private String storageUsername(FileDocument document) {
-        String username = userService.getUserNameById(document.getUserId());
+        String username = ShareAccess.isOwner(userLoginHolder.getUserId(), document.getUserId())
+                ? userLoginHolder.getUsername() : userService.getUserNameById(document.getUserId());
         if (CharSequenceUtil.isBlank(username)) {
             throw new CommonException(ExceptionType.USER_NOT_FIND);
         }
-        return username;
+        return UploadPaths.segment(username);
     }
 
     private FileDocument requiredStorageFolder(UploadApiParamDTO caller, String id, String shareToken) {
@@ -1175,7 +1187,11 @@ public class FileServiceImpl implements IFileService {
         if (caller.getUserId().equals(source.getUserId())) {
             return;
         }
-        Path parent = UploadPaths.directory(source.getPath());
+        FileDocument folder = findParentFolder(source, UploadPaths.directory(source.getPath()));
+        checkFilePermission(folder, shareToken, OperationPermission.UPLOAD);
+    }
+
+    private FileDocument findParentFolder(FileDocument source, Path parent) {
         if (parent.toString().isEmpty()) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
@@ -1188,12 +1204,13 @@ public class FileServiceImpl implements IFileService {
                 || !parent.equals(UploadPaths.documentFolder(folder))) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
-        checkTransferPermission(caller.getUserId(), folder, shareToken, OperationPermission.UPLOAD);
+        return folder;
     }
 
     // 按路径操作没有经过共享文件授权，只允许操作当前登录用户的存储目录。
     private void checkPathOwner(String username) {
-        if (CharSequenceUtil.isBlank(username) || !username.equals(userLoginHolder.getUsername())) {
+        if (CharSequenceUtil.isBlank(userLoginHolder.getUserId()) || CharSequenceUtil.isBlank(username)
+                || !username.equals(userLoginHolder.getUsername())) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
     }
@@ -1269,7 +1286,8 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> renameByPath(String newFileName, String username, String path) {
-        Path path1 = Paths.get(fileProperties.getRootDir(), username, path);
+        checkPathOwner(username);
+        Path path1 = Paths.get(fileProperties.getRootDir(), username).resolve(UploadPaths.directory(path));
         if (!Files.exists(path1)) {
             return ResultUtil.error("修改失败,path参数有误！");
         }
@@ -1297,24 +1315,10 @@ public class FileServiceImpl implements IFileService {
     @Override
     public ResponseResult<FileIntroVO> addFile(String fileName, Boolean isFolder, String username, String parentPath,
             String folder) {
-        UploadApiParamDTO caller = new UploadApiParamDTO();
-        setTransferCaller(caller);
-        if (CharSequenceUtil.isNotBlank(folder)) {
-            FileDocument destination = requiredStorageFolder(caller, folder, currentShareToken());
-            if (destination != null) {
-                username = storageUsername(destination);
-                parentPath = UploadPaths.documentFolder(destination).toString();
-            } else {
-                username = caller.getUsername();
-                Path ossFolder = rawOssPath(folder);
-                parentPath = ossFolder.subpath(1, ossFolder.getNameCount()).toString();
-            }
-        } else {
-            checkPathOwner(username);
-        }
-
-        Path relative = UploadPaths.directory(parentPath).resolve(UploadPaths.segment(fileName));
-        Path target = UploadPaths.userPath(username, relative);
+        Path parent = creationParent(username, parentPath, folder);
+        username = parent.getName(0).toString();
+        Path target = parent.resolve(UploadPaths.segment(fileName));
+        Path relative = target.subpath(1, target.getNameCount());
         String ossPath = UploadPaths.ossPath(target);
         if (ossPath != null) {
             return ResultUtil.success(webOssService.addFile(ossPath, isFolder, target));
@@ -1350,7 +1354,7 @@ public class FileServiceImpl implements IFileService {
         String fileId = uploadFile(username, path.toFile());
         fileIntroVO.setId(fileId);
         // 文件操作日志
-        logService.syncAddLogFileOperation(username, Paths.get(parentPath, fileName).toString(),
+        logService.syncAddLogFileOperation(username, relative.toString(),
                 "新建文件" + (BooleanUtil.isTrue(isFolder) ? "夹" : ""));
         return ResultUtil.success(fileIntroVO);
     }
@@ -1573,65 +1577,86 @@ public class FileServiceImpl implements IFileService {
     @Override
     public ResponseResult<Object> setTag(EditTagDTO editTagDTO) {
         String userId = userLoginHolder.getUserId();
-
-        List<Tag> tagList = tagService.getTagIdsByTagDTOList(editTagDTO.getTagList(), userId);
-
-        fileDAO.setTagsByIdIn(editTagDTO.getFileIds(), tagList);
-
-        if (editTagDTO.getRemoveTagIds() == null || editTagDTO.getRemoveTagIds().isEmpty()) {
-            log.debug("修改标签, fileIds: {}, tagList: {}", editTagDTO.getFileIds(), editTagDTO.getTagList());
-            editTagDTO.getFileIds().forEach(luceneService::pushCreateIndexQueue);
-        } else {
-            // 删除标签并修改相关文件
-            deleteTgs(editTagDTO.getRemoveTagIds());
+        ShareAccess.requireOwner(userId, userId);
+        List<String> fileIds = requireFiles(editTagDTO.getFileIds(), true).stream().map(FileDocument::getId).toList();
+        List<TagDTO> assigned = editTagDTO.getTagList() == null ? List.of() : editTagDTO.getTagList();
+        List<String> removed = editTagDTO.getRemoveTagIds() == null ? List.of() : editTagDTO.getRemoveTagIds();
+        for (TagDTO requested : assigned) {
+            if (requested == null || CharSequenceUtil.isBlank(requested.getName())) {
+                throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+            }
+            TagDO existing = CharSequenceUtil.isBlank(requested.getId())
+                    ? tagService.getTagInfo(userId, requested.getName())
+                    : tagService.requireFileTag(userId, requested.getId());
+            if (existing != null) {
+                checkLinkedFiles(existing.getId(), userId);
+            }
+        }
+        var filesToReindex = new LinkedHashSet<>(fileIds);
+        for (String id : removed) {
+            tagService.requireFileTag(userId, id);
+            filesToReindex.addAll(checkLinkedFiles(id, userId));
         }
 
-        // 推送消息
-        messageService.pushMessage(userLoginHolder.getUsername(), tagService.list(userId), "updateTags");
-
+        List<Tag> tagList = tagService.getTagIdsByTagDTOList(assigned, userId);
+        fileDAO.setTagsByIdIn(fileIds, tagList);
+        if (!removed.isEmpty()) {
+            deleteTgs(removed);
+        }
+        filesToReindex.forEach(luceneService::pushCreateIndexQueue);
+        pushFileTags(userId);
         return ResultUtil.success();
     }
 
     @Override
     public ResponseResult<Object> setTag(String tagId, String tagName, String color) {
-        TagDO tagDO = tagService.getTagInfo(tagId);
-        if (tagDO == null) {
-            return ResultUtil.error("标签不存在");
-        }
-        TagDTO tagDTO = tagDO.toTagDTO();
+        String userId = userLoginHolder.getUserId();
+        TagDO tag = tagService.requireFileTag(userId, tagId);
+        List<String> linkedFiles = checkLinkedFiles(tagId, userId);
+        TagDTO tagDTO = tag.toTagDTO();
+        tagDTO.setSort(tag.getSort());
         if (CharSequenceUtil.isNotBlank(tagName)) {
             tagDTO.setName(tagName);
         }
         if (CharSequenceUtil.isNotBlank(color)) {
             tagDTO.setColor(color);
         }
-        tagService.update(tagDTO);
-        List<TagDTO> tagList = List.of(tagDTO);
-        EditTagDTO editTagDTO = new EditTagDTO();
-        editTagDTO.setTagList(tagList);
-        editTagDTO.setFileIds(fileDAO.getFileIdListByTagId(tagId));
-        setTag(editTagDTO);
-        return ResultUtil.success();
+        ResponseResult<Object> result = tagService.update(tagDTO);
+        if (result.getCode() == 0) {
+            fileDAO.updateTagInfoInFiles(tagId, tagDTO.getName(), tagDTO.getColor());
+            linkedFiles.forEach(luceneService::pushCreateIndexQueue);
+            pushFileTags(userId);
+        }
+        return result;
     }
 
     @Override
     public ResponseResult<Object> deleteTag(String tagId) {
+        String userId = userLoginHolder.getUserId();
+        tagService.requireFileTag(userId, tagId);
+        List<String> linkedFiles = checkLinkedFiles(tagId, userId);
         deleteTgs(List.of(tagId));
-        messageService.pushMessage(userLoginHolder.getUsername(), tagService.list(userLoginHolder.getUserId()),
-                "updateTags");
+        linkedFiles.forEach(luceneService::pushCreateIndexQueue);
+        pushFileTags(userId);
         return ResultUtil.success();
     }
 
-    /**
-     * 删除标签并修改相关文件
-     *
-     * @param removeTagIds removeTagIds
-     */
+    private List<String> checkLinkedFiles(String tagId, String userId) {
+        List<String> fileIds = fileDAO.getFileIdListByTagId(tagId);
+        for (String id : fileIds) {
+            FileDocument file = commonFileService.getFileDocumentById(id, true);
+            ShareAccess.requireOwner(userId, file == null ? null : file.getUserId());
+        }
+        return fileIds;
+    }
+
     private void deleteTgs(List<String> removeTagIds) {
         tagService.delete(removeTagIds);
         fileDAO.removeTagsByTagIdIn(removeTagIds);
-        // 修改相关文件索引
-        removeTagIds.forEach(luceneService::pushCreateIndexQueue);
+    }
+
+    private void pushFileTags(String userId) {
+        messageService.pushMessage(userLoginHolder.getUsername(), tagService.list(userId), "updateTags");
     }
 
     @NotNull
@@ -1710,16 +1735,20 @@ public class FileServiceImpl implements IFileService {
             if (CharSequenceUtil.isBlank(upload.getTargetPath())) {
                 throw new CommonException(ExceptionType.WARNING.getCode(), "目标文件夹不能为空");
             }
-            String username = userService.getUserNameById(upload.getUserId());
+            String username = upload.getUsername();
+            Path relative = UploadPaths.directory(upload.getTargetPath());
             FileBaseDTO fileBaseDTO = commonFileService.getFileBaseDTO(username,
-                    Paths.get(fileProperties.getRootDir(), username, upload.getTargetPath()).toString());
-            FileDocument fileDocument = fileDAO.findByUserIdAndPathAndName(fileBaseDTO.getUserId(),
+                    Paths.get(fileProperties.getRootDir(), username).resolve(relative).toString());
+            FileDocument fileDocument = fileBaseDTO == null ? null : fileDAO.findByUserIdAndPathAndName(upload.getUserId(),
                     fileBaseDTO.getPath(), fileBaseDTO.getName());
             if (fileDocument == null) {
                 if (getPreOssPath(upload, to) != null) {
                     return null;
                 }
                 throw new CommonException(ExceptionType.WARNING.getCode(), "目标文件夹不存在");
+            }
+            if (!Boolean.TRUE.equals(fileDocument.getIsFolder()) || fileDocument.getMountFileId() != null) {
+                throw new CommonException(ExceptionType.DIR_NOT_FIND);
             }
             return fileDocument;
         } else {
@@ -1731,7 +1760,14 @@ public class FileServiceImpl implements IFileService {
                 toFileDocument.setName("");
                 toFileDocument.setUserId(upload.getUserId());
             } else {
-                toFileDocument = getOriginalFileDocumentById(to);
+                toFileDocument = commonFileService.getFileDocumentById(to, true);
+                if (toFileDocument != null && toFileDocument.getMountFileId() != null) {
+                    toFileDocument = resolveMount(toFileDocument);
+                }
+                if (toFileDocument != null && (!Boolean.TRUE.equals(toFileDocument.getIsFolder())
+                        || toFileDocument.getMountFileId() != null)) {
+                    throw new CommonException(ExceptionType.DIR_NOT_FIND);
+                }
             }
             return toFileDocument;
         }
@@ -1792,21 +1828,6 @@ public class FileServiceImpl implements IFileService {
 
     private static String replaceStart(String str, CharSequence searchStr, CharSequence replacement) {
         return replacement + str.substring(searchStr.length());
-    }
-
-    private boolean renameFileError(String newFileName, String fileId, String filePath, File file) {
-        fileDAO.setNameAndSuffixById(newFileName, MyFileUtils.extName(newFileName), fileId);
-        boolean isRename = false;
-        try {
-            isRename = file.renameTo(new File(filePath + newFileName));
-        } finally {
-            if (!isRename) {
-                String name = file.getName();
-                String suffix = MyFileUtils.extName(name);
-                fileDAO.setNameAndSuffixById(name, suffix, fileId);
-            }
-        }
-        return !isRename;
     }
 
     /**
@@ -1932,40 +1953,35 @@ public class FileServiceImpl implements IFileService {
     }
 
     private void verifyMountedUpload(String userId, FileDocument folder) {
-        ShareDO share = folder.getShareId() == null ? null : shareDAO.findById(folder.getShareId());
-        if (share == null || share.getFileId() == null || !Objects.equals(share.getUserId(), folder.getUserId())
-                || (share.getExpireDate() != null && !share.getExpireDate().isAfter(LocalDateTime.now(TimeUntils.ZONE_ID)))
-                || share.getOperationPermissionList() == null || !share.getOperationPermissionList().contains(OperationPermission.UPLOAD)
-                || !fileDAO.existsByUserIdAndMountFileId(userId, share.getFileId())) {
-            throw new CommonException(ExceptionType.PERMISSION_DENIED);
-        }
-        FileDocument root = commonFileService.getFileDocumentById(share.getFileId(), true);
-        if (root == null || !UploadPaths.isWithin(root, folder)) {
+        checkFilePermission(folder, currentShareToken(), OperationPermission.UPLOAD);
+        ShareDO share = shareDAO.findById(folder.getShareId());
+        if (share == null || !fileDAO.existsByUserIdAndMountFileId(userId, share.getFileId())) {
             throw new CommonException(ExceptionType.PERMISSION_DENIED);
         }
     }
 
+    private Path creationParent(String username, String path, String folderId) {
+        String caller = userLoginHolder.getUsername();
+        if (CharSequenceUtil.isBlank(userLoginHolder.getUserId()) || CharSequenceUtil.isBlank(caller)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        if (CharSequenceUtil.isBlank(folderId) || Constants.REGION_DEFAULT.equals(folderId)) {
+            if (CharSequenceUtil.isNotBlank(username)) {
+                checkPathOwner(username);
+            }
+            return UploadPaths.userPath(caller, UploadPaths.directory(path));
+        }
+        FileDocument folder = requireFile(folderId, currentShareToken(), true, OperationPermission.UPLOAD);
+        if (!Boolean.TRUE.equals(folder.getIsFolder())) {
+            throw new CommonException(ExceptionType.DIR_NOT_FIND);
+        }
+        return folderStoragePath(storageUsername(folder), folder);
+    }
+
     @Override
     public ResponseResult<Object> newFolder(UploadApiParamDTO upload) {
-        UploadApiParamDTO caller = new UploadApiParamDTO();
-        setTransferCaller(caller);
-        Path parent;
-        String username = caller.getUsername();
-        if (CharSequenceUtil.isNotBlank(upload.getFolder())) {
-            FileDocument folder = requiredStorageFolder(caller, upload.getFolder(), currentShareToken());
-            if (folder == null) {
-                parent = rawOssPath(upload.getFolder());
-            } else {
-                username = storageUsername(folder);
-                parent = UploadPaths.userPath(username, UploadPaths.documentFolder(folder));
-            }
-        } else {
-            if (CharSequenceUtil.isNotBlank(upload.getUsername())) {
-                checkPathOwner(upload.getUsername());
-            }
-            parent = UploadPaths.userPath(username, UploadPaths.directory(upload.getCurrentDirectory()));
-        }
-
+        Path parent = creationParent(upload.getUsername(), upload.getCurrentDirectory(), upload.getFolder());
+        String username = parent.getName(0).toString();
         if (!upload.getFolderPath().isEmpty()) {
             parent = parent.resolve(UploadPaths.relative(upload.getFolderPath()));
         }
@@ -1999,6 +2015,7 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> favorite(List<String> fileIds) throws CommonException {
+        requireFiles(fileIds, true);
         fileIds.forEach(fileId -> checkOssPath(fileId, true));
         fileDAO.setIsFavoriteByIdIn(fileIds, true);
         fileIds.forEach(luceneService::pushCreateIndexQueue);
@@ -2053,6 +2070,7 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> unFavorite(List<String> fileIds) {
+        requireFiles(fileIds, true);
         fileIds.forEach(fileId -> checkOssPath(fileId, false));
         fileDAO.setIsFavoriteByIdIn(fileIds, false);
         fileIds.forEach(luceneService::pushCreateIndexQueue);
@@ -2077,41 +2095,77 @@ public class FileServiceImpl implements IFileService {
     @Override
     public ResponseResult<Object> delete(String username, String currentDirectory, List<String> fileIds,
             String operator, boolean sweep) {
-        username = deleteOss(username, currentDirectory, fileIds, operator);
-        if (username == null) {
-            return ResultUtil.success();
-        }
-        List<FileBaseOssPathDTO> fileDocuments = fileDAO.findFileBaseOssPathDTOByIdIn(fileIds);
-        boolean isDel = false;
-        for (FileBaseOssPathDTO fileDocument : fileDocuments) {
-            if (fileDocument.getOssFolder() != null) {
-                throw new CommonException("不能删除oss根目录");
+        List<FileDocument> files = requireFiles(fileIds, false, OperationPermission.DELETE);
+        FileDocument first = files.getFirst();
+        String owner = first.getUserId();
+        String ossPath = ossRoute(first.getId());
+        for (FileDocument file : files) {
+            if (!ShareAccess.isOwner(owner, file.getUserId()) || !Objects.equals(ossPath, ossRoute(file.getId()))) {
+                throw new CommonException(ExceptionType.PERMISSION_DENIED);
             }
-            if (CommonFileService.isLock(fileDocument)) {
+            if (file.getOssFolder() != null || (ossPath != null && rawOssPath(file.getId()).getNameCount() == 2)) {
+                throw new CommonException(ExceptionType.LOCKED_RESOURCES.getCode(), "不能删除oss根目录");
+            }
+            if (CommonFileService.isLock(new FileBaseDTO(file))) {
                 throw new CommonException(ExceptionType.LOCKED_RESOURCES);
             }
-            if (sweep) {
-                String currentDirectory1 = commonFileService.getUserDirectory(fileDocument.getPath());
-                String filePath = fileProperties.getRootDir() + File.separator + username + currentDirectory1
-                        + fileDocument.getName();
-                File file = new File(filePath);
-                isDel = FileUtil.del(file);
-            } else {
-                if (!BooleanUtil.isTrue(fileDocument.getIsFolder())) {
-                    isDel = true;
-                }
-            }
-            isDel = delFolder(username, sweep, fileDocument, isDel);
-            messageService.pushMessage(username, fileDocument.getPath(), Constants.DELETE_FILE);
-            deleteFileLog(isDel, username, sweep, fileDocument);
         }
-        delDependencies(username, fileIds, sweep, isDel);
+        String storageUser = storageUsername(first);
+        List<String> ids = files.stream().map(FileDocument::getId).toList();
+        if (ossPath != null) {
+            commonFileService.deleteDependencies(storageUser, ids);
+            webOssService.delete(ossPath, ids);
+            return ResultUtil.success();
+        }
+
+        List<Path> paths;
+        try {
+            Path storage = Path.of(fileProperties.getRootDir()).toRealPath();
+            paths = new ArrayList<>(files.size());
+            for (FileDocument file : files) {
+                if (file.getMountFileId() != null) {
+                    paths.add(null);
+                    continue;
+                }
+                Path path = UploadPaths.local(storage, UploadPaths.userPath(storageUser, UploadPaths.documentFolder(file)),
+                        Boolean.TRUE.equals(file.getIsFolder()));
+                if (UploadPaths.attributes(path) == null) {
+                    throw new CommonException(ExceptionType.FILE_NOT_FIND);
+                }
+                paths.add(path);
+            }
+        } catch (IOException e) {
+            throw new CommonException(ExceptionType.FILE_NOT_FIND);
+        }
+        List<String> deletedIds = new ArrayList<>();
+        boolean unmounted = false;
+        for (int i = 0; i < files.size(); i++) {
+            FileDocument file = files.get(i);
+            FileBaseDTO base = new FileBaseDTO(file);
+            if (file.getMountFileId() != null) {
+                fileDAO.removeById(file.getId());
+                unmounted = true;
+                commonFileService.deleteDependencies(storageUser, List.of(file.getId()));
+                messageService.pushMessage(storageUser, file.getPath(), Constants.DELETE_FILE);
+                deleteFileLog(logService.getLogOperation(), true, storageUser, sweep, base);
+                continue;
+            }
+            boolean deleted = !sweep || FileUtil.del(paths.get(i).toFile());
+            if (deleted) {
+                delFolder(storageUser, sweep, base);
+                deletedIds.add(file.getId());
+                messageService.pushMessage(storageUser, file.getPath(), Constants.DELETE_FILE);
+                deleteFileLog(logService.getLogOperation(), true, storageUser, sweep, base);
+            }
+        }
+        delDependencies(storageUser, deletedIds, sweep, unmounted);
         return ResultUtil.success();
     }
 
-    private void delDependencies(String username, List<String> fileIds, boolean sweep, boolean isDel) {
-        OperationTips operationTips = OperationTips.builder().operation(sweep ? "删除" : "移动到回收站").build();
-        if (isDel) {
+    private void delDependencies(String username, List<String> fileIds, boolean sweep, boolean unmounted) {
+        OperationTips operationTips = OperationTips.builder().operation(sweep ? "删除" : "移动到回收站")
+                .success(unmounted || !fileIds.isEmpty()).build();
+        if (!fileIds.isEmpty()) {
             if (sweep) {
                 // fileDAO.removeByIdIn(fileIds);
                 fileIds.forEach(fileDAO::removeById);
@@ -2121,14 +2175,11 @@ public class FileServiceImpl implements IFileService {
                 moveToTrash(username, delFileDocumentList, false);
             }
             commonFileService.deleteDependencies(username, fileIds);
-            operationTips.setSuccess(true);
-        } else {
-            operationTips.setSuccess(false);
         }
         messageService.pushMessage(username, operationTips, Constants.OPERATION_TIPS);
     }
 
-    private boolean delFolder(String username, boolean sweep, FileBaseOssPathDTO fileBaseDTO, boolean isDel) {
+    private void delFolder(String username, boolean sweep, FileBaseDTO fileBaseDTO) {
         if (Boolean.TRUE.equals(fileBaseDTO.getIsFolder())) {
             // 删除文件夹及其下的所有文件
             List<String> delFileIds;
@@ -2143,9 +2194,7 @@ public class FileServiceImpl implements IFileService {
                 delFileIds = fileDAO.findAllIdsAndRemoveByFolder(fileBaseDTO);
             }
             commonFileService.deleteDependencies(username, delFileIds);
-            isDel = true;
         }
-        return isDel;
     }
 
     /**
@@ -2175,36 +2224,13 @@ public class FileServiceImpl implements IFileService {
         logService.asyncAddLogFileOperation(logOperation, username, filepath, desc);
     }
 
-    private void deleteFileLog(boolean isDel, String username, boolean sweep, FileBaseOssPathDTO fileDocument) {
-        deleteFileLog(logService.getLogOperation(), isDel, username, sweep, fileDocument);
-    }
-
-    private String deleteOss(String username, String currentDirectory, List<String> fileIds, String operator) {
-        FileDocument doc = commonFileService.getById(fileIds.getFirst());
-        List<OperationPermission> operationPermissionList = null;
-        if (doc != null) {
-            username = userService.getUserNameById(doc.getUserId());
-            currentDirectory = doc.getPath();
-            operationPermissionList = doc.getOperationPermissionList();
-        }
-        commonFileService.checkPermissionUsername(username, operator, operationPermissionList,
-                OperationPermission.DELETE);
-        Path prePth = Paths.get(username, currentDirectory);
-        String ossPath = CaffeineUtil.getOssPath(prePth);
-        if (ossPath != null) {
-            commonFileService.deleteDependencies(username, fileIds);
-            webOssService.delete(ossPath, fileIds);
-            return null;
-        }
-        return username;
-    }
-
     @Override
     public ResponseResult<Object> restore(List<String> fileIds, String username) {
+        String owner = requireTrashOwner(fileIds, username);
         LogOperation logOperation = logService.getLogOperation();
         logOperation.setOperationFun("从回收站还原文件");
         Completable.fromAction(() -> {
-            restoreFile(username, fileIds, logOperation);
+            restoreFile(username, owner, fileIds, logOperation);
             OperationTips operationTips = OperationTips.builder().success(true).operation("还原").build();
             messageService.pushMessage(username, operationTips, Constants.OPERATION_TIPS);
         }).subscribeOn(Schedulers.io())
@@ -2216,10 +2242,10 @@ public class FileServiceImpl implements IFileService {
 
     @Override
     public ResponseResult<Object> sweep(List<String> fileIds, String username) {
+        String owner = requireTrashOwner(fileIds, username);
         LogOperation logOperation = logService.getLogOperation();
         Completable.fromAction(() -> {
-            commonFileService.deleteDependencies(username, fileIds);
-            deleteTrash(username, fileIds, logOperation);
+            deleteTrash(username, owner, fileIds, logOperation);
             OperationTips operationTips = OperationTips.builder().success(true).operation("删除").build();
             messageService.pushMessage(username, operationTips, Constants.OPERATION_TIPS);
         }).subscribeOn(Schedulers.io())
@@ -2229,55 +2255,50 @@ public class FileServiceImpl implements IFileService {
         return ResultUtil.success();
     }
 
+    private String requireTrashOwner(List<String> ids, String username) {
+        checkPathOwner(username);
+        String owner = userLoginHolder.getUserId();
+        if (CharSequenceUtil.isBlank(owner) || ids == null || ids.isEmpty()
+                || ids.stream().anyMatch(CharSequenceUtil::isBlank)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        if (trashDAO.findIdsByUserIdAndIdIn(owner, ids).size() != ids.stream().distinct().count()) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return owner;
+    }
+
     @Override
     public ResponseResult<FileController.DownloadBeforeResult> isAllowDownload(List<String> fileIds) {
-        if (fileIds.isEmpty()) {
-            return ResultUtil.error("文件不存在");
-        }
-        LogOperation logOperation = logService.getLogOperation();
-        Completable.fromAction(() -> {
-            // 文件操作日志
-            FileDocument fileDocument = commonFileService.getById(fileIds.getFirst());
-            if (fileDocument == null) {
-                return;
-            }
-            String fileUsername = userService.getUserNameById(fileDocument.getUserId());
-            String desc;
-            if (fileIds.size() > 1) {
-                desc = fileDocument.getPath() + fileDocument.getName() + ",等" + fileIds.size() + "个文件";
-            } else {
-                desc = fileDocument.getPath() + fileDocument.getName();
-            }
-            logService.asyncAddLogFileOperation(logOperation, fileUsername, desc, "下载文件");
-        }).subscribeOn(Schedulers.io())
-                .doOnError(e -> log.error(e.getMessage(), e))
-                .onErrorComplete()
-                .subscribe();
-        return ResultUtil.success(new FileController.DownloadBeforeResult(true, false, null));
+        return allowDownload(requireFiles(fileIds, false, OperationPermission.DOWNLOAD));
     }
 
     @Override
     public ResponseResult<FileController.DownloadBeforeResult> isAllowPackageDownload(List<String> fileIds) {
-        if (fileIds.isEmpty()) {
-            return ResultUtil.error("文件不存在");
+        List<FileDocument> files = requireFiles(fileIds, false, OperationPermission.DOWNLOAD);
+        packagePaths(files);
+        return allowDownload(files);
+    }
+
+    private ResponseResult<FileController.DownloadBeforeResult> allowDownload(List<FileDocument> files) {
+        FileDocument first = files.getFirst();
+        String username = storageUsername(first);
+        String desc = first.getPath() + first.getName();
+        if (files.size() > 1) {
+            desc += ",等" + files.size() + "个文件";
         }
-        for (String fileId : fileIds) {
-            // 判断是否为ossPath
-            Path path = Paths.get(fileId);
-            String ossPath = CaffeineUtil.getOssPath(path);
-            if (ossPath != null) {
-                throw new CommonException(ExceptionType.WARNING.getCode(), "暂不支持打包下载");
-            }
-        }
-        return isAllowDownload(fileIds);
+        logService.asyncAddLogFileOperation(logService.getLogOperation(), username, desc, "下载文件");
+        return ResultUtil.success(new FileController.DownloadBeforeResult(true, false, null));
     }
 
     @Override
     public ResponseResult<Object> clearTrash(String username) {
+        checkPathOwner(username);
+        String userId = userLoginHolder.getUserId();
+        ShareAccess.requireOwner(userId, userService.getUserIdByUserName(username));
         LogOperation logOperation = logService.getLogOperation();
         logOperation.setOperationFun("清空回收站");
         Completable.fromAction(() -> {
-            String userId = userService.getUserIdByUserName(username);
             List<String> fileIds = trashDAO.findAllIdsAndRemove(userId);
             commonFileService.deleteDependencies(username, fileIds);
             Path trashPath = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), username,
@@ -2293,13 +2314,11 @@ public class FileServiceImpl implements IFileService {
         return ResultUtil.success();
     }
 
-    private void deleteTrash(String username, List<String> fileIds, LogOperation logOperation) {
-        List<FileBaseDTO> fileDocumentList = trashDAO.findAllFileBaseDTOAndRemoveByIdIn(fileIds);
+    private void deleteTrash(String username, String owner, List<String> fileIds, LogOperation logOperation) {
+        List<FileBaseDTO> fileDocumentList = trashDAO.findAllFileBaseDTOAndRemoveByUserIdAndIdIn(owner, fileIds);
+        commonFileService.deleteDependencies(username, fileDocumentList.stream().map(FileBaseDTO::getId).toList());
         // 删除文件
         fileDocumentList.forEach(trashFileDocument -> {
-            Path path = Paths.get(fileProperties.getRootDir(), username, trashFileDocument.getPath(),
-                    trashFileDocument.getName());
-            PathUtil.del(path);
             Path trashFilePath = getTrashFilePath(username, trashFileDocument);
             PathUtil.del(trashFilePath);
             deleteFileLog(logOperation, true, username, true, trashFileDocument);
@@ -2338,9 +2357,9 @@ public class FileServiceImpl implements IFileService {
                 fileProperties.getJmalcloudTrashDir(), fileDocument.getId() + fileDocument.getName());
     }
 
-    public void restoreFile(String username, List<String> trashFileIdList, LogOperation logOperation) {
-        trashFileIdList.forEach(trashFileId -> {
-            FileDocument trashFileDocument = trashDAO.findAndRemoveById(trashFileId);
+    private void restoreFile(String username, String owner, List<String> trashFileIdList, LogOperation logOperation) {
+        trashFileIdList.stream().distinct().forEach(trashFileId -> {
+            FileDocument trashFileDocument = trashDAO.findAndRemoveByUserIdAndId(owner, trashFileId);
             if (trashFileDocument != null) {
                 if (BooleanUtil.isTrue(trashFileDocument.getMove())) {
                     // 从回收站移动到原位置

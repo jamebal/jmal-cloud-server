@@ -35,6 +35,7 @@ import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
 class FileTransferAccessTest {
+    private static final String SHARE_ID = "507f1f77bcf86cd799439011";
     private static final String BOB_OSS = "/bob/transfer-test-bucket";
     private static final String ALICE_OSS = "/alice/transfer-test-bucket";
 
@@ -76,12 +77,33 @@ class FileTransferAccessTest {
     }
 
     @Test
-    void moveChecksTheEntireBatchBeforeSchedulingAnyWork() {
-        when(common.getFileDocumentById("bob-file", true)).thenReturn(document("bob-file", "bob-id"));
-        when(common.getFileDocumentById("alice-file", true)).thenReturn(document("alice-file", "alice-id"));
+    void deleteOnlyShareCannotBeCopiedOrCheckedForConflicts() {
+        FileDocument source = document("alice-file", "alice-id");
+        source.setPath("/");
+        source.setName("file.txt");
+        share(source, OperationPermission.DELETE);
 
-        assertDenied(() -> service.move(new UploadApiParamDTO(), List.of("bob-file", "alice-file"),
+        assertDenied(() -> service.copy(new UploadApiParamDTO(), List.of(source.getId()), Constants.REGION_DEFAULT, null));
+        assertDenied(() -> service.checkMoveOrCopy(new UploadApiParamDTO(), List.of(source.getId()),
                 Constants.REGION_DEFAULT, null));
+    }
+
+    @Test
+    void moveRejectsTheEntireBatchWhenASharedSourceOnlyAllowsDelete() {
+        FileDocument owned = document("bob-file", "bob-id");
+        owned.setPath("/in/");
+        owned.setName("owned.txt");
+        when(common.getFileDocumentById(owned.getId(), true)).thenReturn(owned);
+        FileDocument shared = document("alice-file", "alice-id");
+        shared.setPath("/");
+        shared.setName("file.txt");
+        share(shared, OperationPermission.DELETE);
+
+        assertDenied(() -> service.move(new UploadApiParamDTO(), List.of(owned.getId(), shared.getId()),
+                Constants.REGION_DEFAULT, null));
+        verify(common).getFileDocumentById(owned.getId(), true);
+        verify(common).getFileDocumentById(shared.getId(), true);
+        verifyNoMoreInteractions(common);
     }
 
     @Test
@@ -107,19 +129,12 @@ class FileTransferAccessTest {
     void activePrivateShareAllowsCopyWithTokenButNotMoveWithoutDeletePermission() {
         CaffeineUtil.setOssDiameterPrefixCache(BOB_OSS, mock(BucketInfo.class));
         FileDocument foreign = document("alice-file", "alice-id");
-        foreign.setIsShare(true);
-        foreign.setExpiresAt(Long.MAX_VALUE);
-        foreign.setShareId("share1");
-        when(common.getFileDocumentById("alice-file", true)).thenReturn(foreign);
-        ShareDO share = new ShareDO();
-        share.setId("share1");
-        share.setUserId("alice-id");
+        foreign.setPath("/");
+        foreign.setName("file.txt");
+        ShareDO share = share(foreign, OperationPermission.DOWNLOAD);
         share.setIsPrivacy(true);
         share.setExtractionCode("test");
-        share.setOperationPermissionList(List.of(OperationPermission.DOWNLOAD));
-        when(shares.findById("share1")).thenReturn(share);
         String target = BOB_OSS + "/folder/";
-        when(common.getFileDocumentById(target, true)).thenReturn(null);
         String token = ShortSignedIdUtil.generateToken(share.getId(), share.getExtractionCode());
 
         assertDenied(() -> service.copy(new UploadApiParamDTO(), List.of("alice-file"), target, null));
@@ -132,16 +147,54 @@ class FileTransferAccessTest {
     }
 
     @Test
-    void conflictPreviewOnlyReturnsFieldsNeededForTheConflict() {
-        FileDocument source = document("bob-file", "bob-id");
+    void activePrivateShareAllowsMoveWithBothPermissionsAndAValidToken() {
+        CaffeineUtil.setOssDiameterPrefixCache(BOB_OSS, mock(BucketInfo.class));
+        FileDocument source = document("alice-file", "alice-id");
+        source.setPath("/");
         source.setName("file.txt");
+        ShareDO share = share(source, OperationPermission.DOWNLOAD, OperationPermission.DELETE);
+        share.setIsPrivacy(true);
+        share.setExtractionCode("test");
+        String token = ShortSignedIdUtil.generateToken(share.getId(), share.getExtractionCode());
+        String target = BOB_OSS + "/folder/";
+        when(users.getUserNameById("alice-id")).thenReturn("alice");
+        when(ossCopy.copyLocalToOss(BOB_OSS, source.getId(), "alice", target, true)).thenReturn(ResultUtil.success());
+
+        assertEquals(0, service.move(new UploadApiParamDTO(), List.of(source.getId()), target, token).getCode());
+        verify(shares).findById(share.getId());
+        verify(ossCopy, timeout(3000)).copyLocalToOss(BOB_OSS, source.getId(), "alice", target, true);
+        verify(files, timeout(3000)).findAllFileBaseDTOAndRemoveByIdIn(List.of(source.getId()));
+    }
+
+    @Test
+    void sharedDestinationRequiresUploadPermission() {
+        FileDocument source = document("bob-file", "bob-id");
+        source.setPath("/");
+        source.setName("file.txt");
+        when(common.getFileDocumentById(source.getId(), true)).thenReturn(source);
+        FileDocument target = document("alice-folder", "alice-id");
+        target.setPath("/");
+        target.setName("folder");
+        target.setIsFolder(true);
+        share(target, OperationPermission.DOWNLOAD);
+
+        assertDenied(() -> service.copy(new UploadApiParamDTO(), List.of(source.getId()), target.getId(), null));
+        assertDenied(() -> service.move(new UploadApiParamDTO(), List.of(source.getId()), target.getId(), null));
+        assertDenied(() -> service.checkMoveOrCopy(new UploadApiParamDTO(), List.of(source.getId()), target.getId(), null));
+    }
+
+    @Test
+    void conflictPreviewAllowsDownloadOnlyAndOnlyReturnsFieldsNeededForTheConflict() {
+        FileDocument source = document("alice-file", "alice-id");
+        source.setPath("/");
+        source.setName("file.txt");
+        share(source, OperationPermission.DOWNLOAD);
         FileDocument existing = document("existing-file", "bob-id");
         existing.setName("file.txt");
         existing.setPath("/");
         existing.setSuffix("txt");
         existing.setContentText("not needed for the preview");
         existing.setExtractionCode("test");
-        when(common.getFileDocumentById(source.getId(), true)).thenReturn(source);
         when(properties.getSeparator()).thenReturn("/");
         when(files.findAllByUserIdAndPathAndNameIn("bob-id", "/", List.of("file.txt"))).thenReturn(List.of(existing));
 
@@ -188,7 +241,20 @@ class FileTransferAccessTest {
 
     private void assertDenied(Executable action) {
         assertEquals(ExceptionType.PERMISSION_DENIED.getCode(), assertThrows(CommonException.class, action).getCode());
-        verifyNoInteractions(logs, properties, files, ossCopy, oss);
+        verifyNoInteractions(logs, properties, files, users, ossCopy, oss);
+    }
+
+    private ShareDO share(FileDocument file, OperationPermission... permissions) {
+        file.setIsShare(true);
+        file.setShareId(SHARE_ID);
+        ShareDO share = new ShareDO();
+        share.setId(SHARE_ID);
+        share.setFileId(file.getId());
+        share.setUserId(file.getUserId());
+        share.setOperationPermissionList(List.of(permissions));
+        when(common.getFileDocumentById(file.getId(), true)).thenReturn(file);
+        when(shares.findById(SHARE_ID)).thenReturn(share);
+        return share;
     }
 
     private static FileDocument document(String id, String owner) {

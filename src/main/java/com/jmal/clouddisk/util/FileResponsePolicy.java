@@ -104,6 +104,11 @@ public final class FileResponsePolicy {
     private FileResponsePolicy() {
     }
 
+    public static boolean isExplicitText(String filename) {
+        String type = INLINE.get(extension(filename));
+        return MediaType.TEXT_PLAIN_VALUE.equals(type) || "text/vtt".equals(type);
+    }
+
     public static Representation stored(String filename, boolean download, String... declarations) {
         String suffix = extension(filename);
         String type = INLINE.getOrDefault(suffix, "");

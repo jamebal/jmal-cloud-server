@@ -143,6 +143,8 @@ public interface IFileService {
      */
     ResponseResult<Object> searchFileAndOpenDir(UploadApiParamDTO upload, String id, String folder);
 
+    ResponseResult<Object> openAuthorizedDirectory(UploadApiParamDTO upload, FileDocument directory);
+
     /**
      * 收藏文件或文件夹
      * @param fileIds 文件id

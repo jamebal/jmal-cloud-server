@@ -19,6 +19,7 @@ public class MyStandardRoot extends StandardRoot {
             }
         }
         if (myDirResourceSet != null) {
+            setCacheStrategy(myDirResourceSet::shouldSkipCache);
             return myDirResourceSet;
         }
         return super.createMainResourceSet();

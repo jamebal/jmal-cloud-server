@@ -22,6 +22,10 @@ import java.nio.file.Path;
 
 /** Keep Spring's resource resolution, method handling and range converters, but supply the final MIME type. */
 final class UploadedFileResourceHandler extends ResourceHttpRequestHandler {
+    private static final MediaType SVG = MediaType.parseMediaType("image/svg+xml");
+    // Also isolate SVGs opened as documents, while retaining styles and embedded images.
+    private static final String SVG_LOGO_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+
     private final boolean requireLocalPath;
 
     UploadedFileResourceHandler(boolean requireLocalPath) {
@@ -40,9 +44,17 @@ final class UploadedFileResourceHandler extends ResourceHttpRequestHandler {
             throw new NoResourceFoundException(HttpMethod.valueOf(request.getMethod()),
                     (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE));
         }
-        var representation = FileResponsePolicy.stored(resource.getFilename(), "download".equals(request.getParameter("o")),
-                (String) request.getAttribute(FileResponsePolicy.DECLARED_TYPE_ATTRIBUTE));
+        boolean download = "download".equals(request.getParameter("o"));
+        boolean inlineSvgLogo = requireLocalPath && !download
+                && Boolean.TRUE.equals(request.getAttribute(FileInterceptor.PUBLIC_LOGO))
+                && "svg".equals(FileResponsePolicy.extension(resource.getFilename()));
+        var representation = inlineSvgLogo ? new FileResponsePolicy.Representation(SVG, null, false)
+                : FileResponsePolicy.stored(resource.getFilename(), download,
+                        (String) request.getAttribute(FileResponsePolicy.DECLARED_TYPE_ATTRIBUTE));
         representation.apply(response);
+        if (inlineSvgLogo) {
+            response.setHeader("Content-Security-Policy", SVG_LOGO_CSP);
+        }
         super.handleRequest(new ResolvedRequest(request, resource, representation), response);
     }
 

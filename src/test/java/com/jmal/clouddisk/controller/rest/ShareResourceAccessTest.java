@@ -7,6 +7,7 @@ import com.jmal.clouddisk.dao.IShareDAO;
 import com.jmal.clouddisk.exception.CommonExceptionHandler;
 import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.ShareDO;
+import com.jmal.clouddisk.model.OperationPermission;
 import com.jmal.clouddisk.model.file.FileDocument;
 import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
@@ -86,6 +87,7 @@ class ShareResourceAccessTest {
         share.setUserId(OWNER);
         share.setFileId(root.getId());
         share.setIsFolder(true);
+        share.setOperationPermissionList(List.of(OperationPermission.DOWNLOAD));
         when(shareDAO.findById(SHARE_ID)).thenReturn(share);
         when(shareDAO.findByShortId(SHARE_LINK)).thenReturn(share);
         when(shareDAO.findByFileId(root.getId())).thenReturn(share);
@@ -97,7 +99,7 @@ class ShareResourceAccessTest {
     void publicShareAllowsRootAndNestedTargetsAcrossReadEndpoints() throws Exception {
         when(files.getById(child.getId(), true)).thenReturn(Optional.of(child));
         when(files.getStreamById(child.getId())).thenReturn(out -> out.write('A'));
-        when(files.searchFileAndOpenDir(any(), eq(folder.getId()), isNull())).thenReturn(ResultUtil.success());
+        when(files.openAuthorizedDirectory(any(), eq(folder))).thenReturn(ResultUtil.success());
 
         mvc.perform(get("/public/file_info").param("shareId", SHARE_LINK).param("fileId", root.getId()))
                 .andExpect(jsonPath("$.data.id").value(root.getId()));
@@ -108,8 +110,8 @@ class ShareResourceAccessTest {
         mvc.perform(asyncDispatch(stream)).andExpect(content().string("A"));
         mvc.perform(get("/public/access-share/open").param("share", SHARE_LINK).param("fileId", folder.getId()))
                 .andExpect(jsonPath("$.code").value(0));
-        verify(files).searchFileAndOpenDir(argThat(upload -> OWNER.equals(upload.getUserId())
-                && "owner".equals(upload.getUsername())), eq(folder.getId()), isNull());
+        verify(files).openAuthorizedDirectory(argThat(upload -> OWNER.equals(upload.getUserId())
+                && "owner".equals(upload.getUsername())), eq(folder));
     }
 
     @Test
@@ -177,6 +179,20 @@ class ShareResourceAccessTest {
         mvc.perform(get("/public/s/packageDownload/file.zip").param("fileId", stale.getId()))
                 .andExpect(jsonPath("$.code").value(ExceptionType.PERMISSION_DENIED.getCode()));
         verifyNoMoreInteractions(files);
+    }
+
+    @Test
+    void sharedArchivesAndDirectDownloadsRequireTheDownloadOperation() throws Exception {
+        share.setOperationPermissionList(List.of(OperationPermission.PUT));
+        mvc.perform(get("/public/s/packageDownload").param("shareId", SHARE_LINK).param("fileIds", child.getId()))
+                .andExpect(jsonPath("$.code").value(ExceptionType.PERMISSION_DENIED.getCode()))
+                .andExpect(header().doesNotExist(HttpHeaders.CONTENT_DISPOSITION));
+        mvc.perform(get("/public/s/packageDownload/file.zip").param("fileId", child.getId()))
+                .andExpect(jsonPath("$.code").value(ExceptionType.PERMISSION_DENIED.getCode()));
+        mvc.perform(get("/api/public/s/download/notes.txt").param("shareId", SHARE_LINK)
+                        .param("fileId", child.getId()).param("shareToken", ""))
+                .andExpect(jsonPath("$.code").value(ExceptionType.PERMISSION_DENIED.getCode()));
+        verifyNoInteractions(files, oss);
     }
 
     @Test
@@ -255,6 +271,23 @@ class ShareResourceAccessTest {
     }
 
     @Test
+    void singleFileShareReturnsMetadataWithoutChangingTheRootExtractionCode() throws Exception {
+        root.setIsFolder(false);
+        root.setExtractionCode("abcd");
+        share.setIsFolder(false);
+        share.setIsPrivacy(true);
+        share.setExtractionCode("abcd");
+        String token = ShortSignedIdUtil.generateToken(SHARE_ID, "abcd");
+
+        mvc.perform(get("/public/access-share").param("share", SHARE_LINK).header(Constants.SHARE_TOKEN, token))
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data[0].id").value(root.getId()))
+                .andExpect(jsonPath("$.data[0].name").value(root.getName()))
+                .andExpect(jsonPath("$.data[0].extractionCode").doesNotExist());
+        assertEquals("abcd", root.getExtractionCode());
+    }
+
+    @Test
     void viewControllerForwardsAnAuthorizedSubShareTargetUsingItsOwnToken() throws Exception {
         share.setFatherShareId("parent-share");
         share.setIsPrivacy(true);
@@ -285,6 +318,26 @@ class ShareResourceAccessTest {
                 .andExpect(jsonPath("$.data.path").value("/mnt/photos/"));
         verify(fileDAO, never()).findByUserIdAndPathAndName(eq("other-owner"), any(), any());
         verify(fileDAO, never()).findByUserIdAndPathAndName(OWNER, "/", "source");
+    }
+
+    @Test
+    void mountedPrivateFolderRequiresTheTokenForTheActualShare() throws Exception {
+        mount();
+        share.setIsPrivacy(true);
+        share.setExtractionCode("abcd");
+        when(fileDAO.findByUserIdAndPathAndName(OWNER, "/source/photos/", "trips")).thenReturn(folder);
+        mvc.perform(get("/mount/folder/id").param("otherFileId", child.getId()).param("path", "/mnt/photos/trips"))
+                .andExpect(jsonPath("$.data").value(""));
+        mvc.perform(get("/mount/file_info").param("fileId", child.getId()))
+                .andExpect(jsonPath("$.code").value(ExceptionType.WARNING.getCode()));
+        verify(fileDAO, never()).findMountFilePath(any(), any());
+
+        String token = ShortSignedIdUtil.generateToken(SHARE_ID, "abcd");
+        mvc.perform(get("/mount/folder/id").param("otherFileId", child.getId()).param("path", "/mnt/photos/trips")
+                        .header(Constants.SHARE_TOKEN, token))
+                .andExpect(jsonPath("$.data").value(folder.getId()));
+        mvc.perform(get("/mount/file_info").param("fileId", child.getId()).header(Constants.SHARE_TOKEN, token))
+                .andExpect(jsonPath("$.data.folder").value(folder.getId()));
     }
 
     @ParameterizedTest
