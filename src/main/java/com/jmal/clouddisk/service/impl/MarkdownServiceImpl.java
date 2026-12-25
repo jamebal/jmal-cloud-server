@@ -66,9 +66,12 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -314,12 +317,21 @@ public class MarkdownServiceImpl implements IMarkdownService {
 
     @Override
     public ResponseResult<Object> sortMarkdown(List<String> fileIdList) {
+        String callerUserId = userLoginHolder.getUserId();
+        requireMarkdownCaller(userLoginHolder.getUsername(), callerUserId);
+        if (fileIdList == null || fileIdList.isEmpty()) {
+            return ResultUtil.success();
+        }
         List<FileDocument> list = new ArrayList<>();
-        for (int i = 0; i < fileIdList.size(); i++) {
-            FileDocument fileDocument = new FileDocument();
-            fileDocument.setPageSort(i);
-            fileDocument.setId(fileIdList.get(i));
-            list.add(fileDocument);
+        Set<String> documentIds = new HashSet<>();
+        for (String fileId : new LinkedHashSet<>(fileIdList)) {
+            String documentId = requireOwnedMarkdown(fileId, callerUserId).getId();
+            if (documentIds.add(documentId)) {
+                FileDocument fileDocument = new FileDocument();
+                fileDocument.setPageSort(list.size());
+                fileDocument.setId(documentId);
+                list.add(fileDocument);
+            }
         }
         articleDAO.updatePageSort(list);
         return ResultUtil.success();
@@ -481,9 +493,28 @@ public class MarkdownServiceImpl implements IMarkdownService {
     }
 
     @Override
-    public ResponseResult<Object> deleteDraft(String fileId, String username) {
-        articleDAO.deleteDraft(fileId, username);
+    public ResponseResult<Object> deleteDraft(String fileId, String ignoredUsername) {
+        String callerUsername = userLoginHolder.getUsername();
+        String callerUserId = userLoginHolder.getUserId();
+        requireMarkdownCaller(callerUsername, callerUserId);
+        FileDocument document = requireOwnedMarkdown(fileId, callerUserId);
+        if (CommonFileService.isLock(new FileBaseDTO(document))) {
+            throw new CommonException(ExceptionType.LOCKED_RESOURCES);
+        }
+        articleDAO.deleteDraft(fileId, callerUsername);
         return ResultUtil.success();
+    }
+
+    private FileDocument requireOwnedMarkdown(String fileId, String callerUserId) {
+        if (CharSequenceUtil.isBlank(fileId)) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        FileDocument document = articleDAO.findByFileId(fileId, Constants.CONTENT_TEXT, Constants.CONTENT_DRAFT, Constants.CONTENT_HTML);
+        if (document == null) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        checkMarkdownOwner(callerUserId, document);
+        return document;
     }
 
     private String getSlug(String newSlug, String name, String fileId) {

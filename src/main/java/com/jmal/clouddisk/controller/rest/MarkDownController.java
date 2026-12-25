@@ -95,7 +95,7 @@ public class MarkDownController {
     @DeleteMapping("/markdown/deleteDraft")
     @Permission("cloud:file:delete")
     @LogOperatingFun(logType = LogOperation.Type.OPERATION)
-    public ResponseResult<Object> deleteDraft(@RequestParam String fileId, @RequestParam String username) {
+    public ResponseResult<Object> deleteDraft(@RequestParam String fileId, @RequestParam(required = false) String username) {
         return markdownService.deleteDraft(fileId, username);
     }
 

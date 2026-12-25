@@ -4,16 +4,22 @@ import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.dao.IFileDAO;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.lucene.LuceneService;
 import com.jmal.clouddisk.model.ArticleParamDTO;
 import com.jmal.clouddisk.model.UploadImageDTO;
 import com.jmal.clouddisk.model.file.FileDocument;
+import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.model.rbac.UserLoginContext;
+import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.util.ResponseResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -27,7 +33,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -174,6 +182,124 @@ class MarkdownWriteAccessTest {
         assertRejected(() -> service.editMarkdown(edit(null, NOTES)));
         assertRejected(() -> service.uploadMarkdownImage(upload));
         assertFalse(Files.exists(root.resolve("bob")));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"bob", "../outside"})
+    void deletesOwnedDraftUsingOnlyTheSessionUsername(String suppliedUsername) {
+        when(articles.findByFileId(NOTE_ID, Constants.CONTENT_TEXT, Constants.CONTENT_DRAFT, Constants.CONTENT_HTML))
+                .thenReturn(note("alice-id"));
+
+        assertEquals(0, service.deleteDraft(NOTE_ID, suppliedUsername).getCode());
+
+        verify(articles).deleteDraft(NOTE_ID, "alice");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"foreign", "missing", "mount", "folder"})
+    void rejectsUnauthorizedDraftDeletionAndWholeSortBatch(String entry) {
+        FileDocument inaccessible = switch (entry) {
+            case "foreign" -> note("bob-id");
+            case "mount" -> {
+                FileDocument document = note("alice-id");
+                document.setMountFileId("mount-id");
+                yield document;
+            }
+            case "folder" -> {
+                FileDocument document = note("alice-id");
+                document.setIsFolder(true);
+                yield document;
+            }
+            default -> null;
+        };
+        when(articles.findByFileId(eq(NOTE_ID), any(String[].class))).thenReturn(note("alice-id"));
+        when(articles.findByFileId(eq(entry), any(String[].class))).thenReturn(inaccessible);
+
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(),
+                assertThrows(CommonException.class, () -> service.deleteDraft(entry, "bob")).getCode());
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(),
+                assertThrows(CommonException.class, () -> service.sortMarkdown(List.of(NOTE_ID, entry))).getCode());
+        verify(articles, never()).deleteDraft(any(), any());
+        verify(articles, never()).updatePageSort(any());
+    }
+
+    @Test
+    void preservesLockedDraft() {
+        FileDocument document = note("alice-id");
+        when(articles.findByFileId(eq(NOTE_ID), any(String[].class))).thenReturn(document);
+        FileBaseDTO lock = new FileBaseDTO(document);
+        CommonFileService.lockFile(lock);
+        try {
+            assertEquals(ExceptionType.LOCKED_RESOURCES.getCode(),
+                    assertThrows(CommonException.class, () -> service.deleteDraft(NOTE_ID, "alice")).getCode());
+            verify(articles, never()).deleteDraft(any(), any());
+        } finally {
+            CommonFileService.unLockFile(lock);
+        }
+    }
+
+    @Test
+    void rejectsDraftDeletionAndSortingWithoutALogin() {
+        doReturn(new UserLoginContext()).when(login).getCurrentUser();
+
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(),
+                assertThrows(CommonException.class, () -> service.deleteDraft(NOTE_ID, "alice")).getCode());
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(),
+                assertThrows(CommonException.class, () -> service.sortMarkdown(List.of(NOTE_ID))).getCode());
+        verifyNoInteractions(articles);
+    }
+
+    @Test
+    void sortsAllOwnedDocumentsInRequestOrder() {
+        FileDocument second = note("alice-id");
+        second.setId("second");
+        when(articles.findByFileId(eq("second"), any(String[].class))).thenReturn(second);
+        when(articles.findByFileId(eq(NOTE_ID), any(String[].class))).thenReturn(note("alice-id"));
+        assertEquals(0, service.sortMarkdown(List.of("second", NOTE_ID)).getCode());
+
+        var calls = inOrder(articles);
+        calls.verify(articles).findByFileId("second", Constants.CONTENT_TEXT, Constants.CONTENT_DRAFT, Constants.CONTENT_HTML);
+        calls.verify(articles).findByFileId(NOTE_ID, Constants.CONTENT_TEXT, Constants.CONTENT_DRAFT, Constants.CONTENT_HTML);
+        verify(articles).updatePageSort(argThat(documents -> documents.stream().map(FileDocument::getId).toList()
+                .equals(List.of("second", NOTE_ID)) && documents.stream().map(FileDocument::getPageSort).toList()
+                .equals(List.of(0, 1))));
+    }
+
+    @Test
+    void sortsRepeatedIdsAndAliasesOnceInFirstOccurrenceOrder() {
+        FileDocument second = note("alice-id");
+        second.setId("second");
+        when(articles.findByFileId(eq("second"), any(String[].class))).thenReturn(second);
+        when(articles.findByFileId(eq(NOTE_ID), any(String[].class))).thenReturn(note("alice-id"));
+        when(articles.findByFileId(eq("alias"), any(String[].class))).thenReturn(second);
+
+        assertEquals(0, service.sortMarkdown(List.of("second", NOTE_ID, "alias", "second", NOTE_ID)).getCode());
+
+        verify(articles, times(1)).findByFileId(eq("second"), any(String[].class));
+        verify(articles, times(1)).findByFileId(eq(NOTE_ID), any(String[].class));
+        verify(articles).updatePageSort(argThat(documents -> documents.stream().map(FileDocument::getId).toList()
+                .equals(List.of("second", NOTE_ID)) && documents.stream().map(FileDocument::getPageSort).toList()
+                .equals(List.of(0, 1))));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    void rejectsTheEntireSortWhenAnIdIsNullOrEmpty(String invalidId) {
+        when(articles.findByFileId(eq(NOTE_ID), any(String[].class))).thenReturn(note("alice-id"));
+
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(),
+                assertThrows(CommonException.class, () -> service.sortMarkdown(Arrays.asList(NOTE_ID, invalidId))).getCode());
+
+        verify(articles).findByFileId(eq(NOTE_ID), any(String[].class));
+        verifyNoMoreInteractions(articles);
+    }
+
+    @Test
+    void treatsAnEmptySortAsANoOp() {
+        assertEquals(0, service.sortMarkdown(List.of()).getCode());
+        assertEquals(0, service.sortMarkdown(null).getCode());
+        verifyNoInteractions(articles);
     }
 
     private void assertRejected(Supplier<ResponseResult<Object>> action) {

@@ -23,7 +23,7 @@ public final class UploadPaths {
     public static String segment(String name) {
         if (name == null || name.isBlank() || name.equals(".") || name.equals("..")
                 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0
-                || name.indexOf('\0') >= 0) {
+                || name.chars().anyMatch(Character::isISOControl)) {
             throw invalidPath();
         }
         return name;
