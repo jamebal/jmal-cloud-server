@@ -22,6 +22,7 @@ import com.jmal.clouddisk.service.impl.RoleService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
 import com.jmal.clouddisk.service.impl.UserServiceImpl;
 import com.jmal.clouddisk.util.CaffeineUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -217,6 +218,71 @@ class OssControllerAuthorizationTest {
         CommonException error = assertThrows(CommonException.class, () -> target.getDownloadUrl(OBJECT_PATH));
         assertEquals(ExceptionType.LOGIN_EXCEPTION.getCode(), error.getCode());
         storageLookup.verifyNoInteractions();
+    }
+
+    @Test
+    void rejectsOversizedOrTooDeepObjectPathsBeforeStorageLookup() throws Exception {
+        // Segment > 255 UTF-8 bytes
+        String overSegment = OWN_MOUNT + "/" + "a".repeat(UploadPaths.MAX_SEGMENT_BYTES + 1);
+        expectCode(mvc.perform(asOwner(Endpoint.INIT.forObject(overSegment), UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+
+        // Multi-byte UTF-8 segment > 255 bytes (86 * 3 = 258 bytes)
+        String overUtf8Segment = OWN_MOUNT + "/" + "测".repeat(86);
+        expectCode(mvc.perform(asOwner(Endpoint.INIT.forObject(overUtf8Segment), UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+
+        // Depth > 32 segments
+        String overDepth = OWN_MOUNT + "/" + String.join("/", java.util.Collections.nCopies(UploadPaths.MAX_PATH_DEPTH + 1, "d"));
+        expectCode(mvc.perform(asOwner(Endpoint.INIT.forObject(overDepth), UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+
+        // realityObjectName > 1024 UTF-8 bytes (5 * 210 + 4 slashes = 1054 bytes)
+        String overTotalLength = OWN_MOUNT + "/" + String.join("/", java.util.Collections.nCopies(5, "x".repeat(210)));
+        expectCode(mvc.perform(asOwner(Endpoint.INIT.forObject(overTotalLength), UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+
+        // Huge raw path (10KB)
+        String hugePath = OWN_MOUNT + "/" + "a".repeat(10 * 1024);
+        expectCode(mvc.perform(asOwner(Endpoint.INIT.forObject(hugePath), UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+
+        storageLookup.verifyNoInteractions();
+    }
+
+    @Test
+    void allowsBoundaryValidObjectPathLengthAndDepth() throws Exception {
+        String depth32Key = String.join("/", java.util.Collections.nCopies(UploadPaths.MAX_PATH_DEPTH, "d"));
+        storageLookup.when(() -> OssConfigService.getOssStorageService(OWN_MOUNT)).thenReturn(storage);
+        when(storage.initiateMultipartUpload(depth32Key)).thenReturn(UPLOAD_ID);
+
+        var result = mvc.perform(asOwner(Endpoint.INIT.forObject(OWN_MOUNT + "/" + depth32Key), UPLOAD));
+        expectCode(result, ExceptionType.SYSTEM_SUCCESS);
+        verify(storage).initiateMultipartUpload(depth32Key);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {Integer.MIN_VALUE, -1, 0, OssController.MAX_MULTIPART_PARTS + 1, Integer.MAX_VALUE})
+    void rejectsInvalidTotalPartsForMultipartPresignUrls(int totalParts) throws Exception {
+        storageLookup.when(() -> OssConfigService.getOssStorageService(OWN_MOUNT)).thenReturn(storage);
+        var req = request(HttpMethod.GET, "/api/oss/presign/upload/multipart/presign-urls")
+                .accept(MediaType.APPLICATION_JSON)
+                .param("objectName", OBJECT_PATH)
+                .param("uploadId", UPLOAD_ID)
+                .param("totalParts", String.valueOf(totalParts));
+
+        expectCode(mvc.perform(asOwner(req, UPLOAD)), ExceptionType.PARAMETERS_VALUE);
+        verifyNoMoreInteractions(storage);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, OssController.MAX_MULTIPART_PARTS})
+    void allowsBoundaryValidTotalPartsForMultipartPresignUrls(int totalParts) throws Exception {
+        storageLookup.when(() -> OssConfigService.getOssStorageService(OWN_MOUNT)).thenReturn(storage);
+        when(storage.getPresignedUploadPartUrls(KEY, UPLOAD_ID, totalParts, 3600)).thenReturn(Map.of(1, SIGNED_URL));
+        var req = request(HttpMethod.GET, "/api/oss/presign/upload/multipart/presign-urls")
+                .accept(MediaType.APPLICATION_JSON)
+                .param("objectName", OBJECT_PATH)
+                .param("uploadId", UPLOAD_ID)
+                .param("totalParts", String.valueOf(totalParts));
+
+        expectCode(mvc.perform(asOwner(req, UPLOAD)), ExceptionType.SYSTEM_SUCCESS);
+        verify(storage).getPresignedUploadPartUrls(KEY, UPLOAD_ID, totalParts, 3600);
     }
 
     private static void registerMount(String username) {

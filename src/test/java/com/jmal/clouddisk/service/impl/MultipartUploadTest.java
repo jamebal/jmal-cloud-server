@@ -78,6 +78,60 @@ class MultipartUploadTest {
     }
 
     @Test
+    void oversizedIdentifiersAreRejectedWithoutSideEffects() throws IOException {
+        List<Path> original = tree();
+        for (String oversized : List.of("a".repeat(MultipartUpload.MAX_IDENTIFIER_LENGTH + 1), "b".repeat(10 * 1024))) {
+            UploadApiParamDTO upload = upload(oversized);
+            assertRejected(upload, 1);
+        }
+        assertEquals(original, tree());
+        verifyNoInteractions(userFiles, files, oss, logs);
+    }
+
+    @Test
+    void maxLengthIdentifierIsAcceptedAndMerges() throws IOException {
+        String maxIdentifier = "a".repeat(MultipartUpload.MAX_IDENTIFIER_LENGTH);
+        UploadApiParamDTO upload = upload(maxIdentifier);
+        assertFalse(save(upload, 1, "abc").isMerge());
+        assertTrue(save(upload, 2, "def").isMerge());
+        assertTrue(service.mergeFile(upload).isUpload());
+        assertEquals("abcdef", Files.readString(root.resolve("alice/dest/example.txt")));
+    }
+
+    @Test
+    void oversizedOrTooDeepPathsAndTotalChunksAreRejectedWithoutSideEffects() throws IOException {
+        List<Path> original = tree();
+
+        // Single segment > 255 UTF-8 bytes
+        String longFilename = "a".repeat(256);
+        UploadApiParamDTO longFileUpload = upload("valid-id");
+        longFileUpload.setFilename(longFilename);
+        longFileUpload.setRelativePath(longFilename);
+        assertRejected(longFileUpload, 1);
+
+        // Relative path depth > 32 segments (combined with /dest -> > 32)
+        String deepRelative = "d/".repeat(32) + "example.txt";
+        UploadApiParamDTO deepUpload = upload("valid-id");
+        deepUpload.setRelativePath(deepRelative);
+        assertRejected(deepUpload, 1);
+
+        // Relative path > 1024 UTF-8 bytes
+        String longRelative = ("a".repeat(100) + "/").repeat(10) + "example.txt";
+        UploadApiParamDTO longRelativeUpload = upload("valid-id");
+        longRelativeUpload.setRelativePath(longRelative);
+        assertRejected(longRelativeUpload, 1);
+
+        // Excessive totalChunks
+        UploadApiParamDTO tooManyChunks = upload("valid-id");
+        tooManyChunks.setTotalChunks(MultipartUpload.MAX_LOCAL_CHUNKS + 1);
+        assertParameterError(() -> save(tooManyChunks, 1, "abc"));
+        assertParameterError(() -> service.checkChunk(tooManyChunks));
+
+        assertEquals(original, tree());
+        verifyNoInteractions(userFiles, files, oss, logs);
+    }
+
+    @Test
     void validOutOfOrderUploadResumesAndMergesWithoutClientTotalChunks() throws IOException {
         UploadApiParamDTO upload = upload("6-dir_file-1txt");
         assertFalse(save(upload, 2, "def").isMerge());

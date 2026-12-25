@@ -158,6 +158,14 @@ public class AwsS3Service implements IOssService {
         Completable.fromAction(this::getMultipartUploads).subscribeOn(Schedulers.io()).doOnError(e -> log.error(e.getMessage(), e)).onErrorComplete().subscribe();
     }
 
+    AwsS3Service(String bucketName, S3Client s3Client, S3Presigner s3Presigner, BaseOssService baseOssService) {
+        this.bucketName = bucketName;
+        this.s3Client = s3Client;
+        this.s3Presigner = s3Presigner;
+        this.baseOssService = baseOssService;
+        this.scheduledThreadPoolExecutor = null;
+    }
+
     static URI normalizeEndpoint(String endpoint) {
         if (CharSequenceUtil.isBlank(endpoint)) {
             throw new IllegalArgumentException("S3 endpoint 不能为空");
@@ -639,6 +647,7 @@ public class AwsS3Service implements IOssService {
                     .uploadId(uploadId)
                     .build();
             s3Client.abortMultipartUpload(request);
+            baseOssService.removeUploadIdCache(objectName, uploadId);
         } catch (Exception e) {
             log.error("Error aborting multipart upload for: {}", objectName, e);
         }
@@ -664,6 +673,7 @@ public class AwsS3Service implements IOssService {
                     .multipartUpload(completedInfo)
                     .build();
             s3Client.completeMultipartUpload(request);
+            baseOssService.removeUploadIdCache(objectName, uploadId);
             baseOssService.onUploadSuccess(objectName, fileTotalSize);
         } catch (Exception e) {
             log.error("Error completing multipart upload for: {}", objectName, e);
@@ -697,7 +707,7 @@ public class AwsS3Service implements IOssService {
 
             CompleteMultipartUploadResponse response = s3Client.completeMultipartUpload(request);
             log.debug("Complete success - location: {}, etag: {}", response.location(), response.eTag());
-
+            baseOssService.removeUploadIdCache(objectName, uploadId);
             baseOssService.onUploadSuccess(objectName, fileTotalSize);
         } catch (Exception e) {
             log.error("Error completing multipart upload for: {}", objectName, e);

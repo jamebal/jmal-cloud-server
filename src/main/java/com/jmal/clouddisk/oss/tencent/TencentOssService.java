@@ -109,6 +109,15 @@ public class TencentOssService implements IOssService {
         createTransferManager();
     }
 
+    TencentOssService(String bucketName, COSClient cosClient, BaseOssService baseOssService) {
+        this.bucketName = bucketName;
+        this.cosClient = cosClient;
+        this.baseOssService = baseOssService;
+        this.region = null;
+        this.transferManager = null;
+        this.scheduledThreadPoolExecutor = null;
+    }
+
     // 创建 TransferManager 实例，这个实例用来后续调用高级接口
     private void createTransferManager() {
         // 创建一个 COSClient 实例，这是访问 COS 服务的基础实例。
@@ -563,6 +572,7 @@ public class TencentOssService implements IOssService {
         AbortMultipartUploadRequest abortMultipartUploadRequest = new AbortMultipartUploadRequest(bucketName, objectName, uploadId);
         try {
             cosClient.abortMultipartUpload(abortMultipartUploadRequest);
+            baseOssService.removeUploadIdCache(objectName, uploadId);
         } catch (CosClientException e) {
             log.error(e.getMessage(), e);
         }
@@ -575,6 +585,7 @@ public class TencentOssService implements IOssService {
         // 完成分片上传
         CompleteMultipartUploadRequest completeMultipartUploadRequest = new CompleteMultipartUploadRequest(bucketName, objectName, uploadId, partETags);
         cosClient.completeMultipartUpload(completeMultipartUploadRequest);
+        baseOssService.removeUploadIdCache(objectName, uploadId);
         baseOssService.onUploadSuccess(objectName, totalSize);
     }
 
@@ -588,6 +599,7 @@ public class TencentOssService implements IOssService {
         // 完成分片上传
         CompleteMultipartUploadRequest completeMultipartUploadRequest = new CompleteMultipartUploadRequest(bucketName, objectName, uploadId, partETags);
         cosClient.completeMultipartUpload(completeMultipartUploadRequest);
+        baseOssService.removeUploadIdCache(objectName, uploadId);
         baseOssService.onUploadSuccess(objectName, fileTotalSize);
     }
 

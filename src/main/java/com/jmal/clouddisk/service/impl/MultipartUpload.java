@@ -39,6 +39,8 @@ import java.util.regex.Pattern;
 public class MultipartUpload {
 
     static final String PARTS_DIRECTORY = ".multipart-v2";
+    static final int MAX_IDENTIFIER_LENGTH = 128;
+    static final int MAX_LOCAL_CHUNKS = 100_000;
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9_.-]+");
     private static final String PART_COUNT_FILE = ".total";
     private static final Object[] LOCKS = new Object[64];
@@ -59,7 +61,11 @@ public class MultipartUpload {
     private final IFileDAO fileDAO;
 
     static String identifier(UploadApiParamDTO upload) {
-        String identifier = UploadPaths.segment(upload.getIdentifier());
+        String raw = upload.getIdentifier();
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_IDENTIFIER_LENGTH) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "非法分片标识");
+        }
+        String identifier = UploadPaths.segment(raw);
         if (!IDENTIFIER.matcher(identifier).matches()) {
             throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "非法分片标识");
         }
@@ -286,7 +292,7 @@ public class MultipartUpload {
         }
         try (InputStream input = Files.newInputStream(metadata, LinkOption.NOFOLLOW_LINKS)) {
             int total = Integer.parseInt(new String(input.readNBytes(11), StandardCharsets.US_ASCII));
-            if (total < 1 || (requested != null && requested != total)) {
+            if (total < 1 || total > MAX_LOCAL_CHUNKS || (requested != null && requested != total)) {
                 throw new CommonException(ExceptionType.PARAMETERS_VALUE);
             }
             return total;
@@ -297,7 +303,7 @@ public class MultipartUpload {
 
     private static int totalChunks(UploadApiParamDTO upload) {
         Integer total = upload.getTotalChunks();
-        if (total == null || total < 1) {
+        if (total == null || total < 1 || total > MAX_LOCAL_CHUNKS) {
             throw new CommonException(ExceptionType.PARAMETERS_VALUE);
         }
         return total;

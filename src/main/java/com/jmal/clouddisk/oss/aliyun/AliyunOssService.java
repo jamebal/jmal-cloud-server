@@ -97,6 +97,13 @@ public class AliyunOssService implements IOssService {
                 .subscribe();
     }
 
+    AliyunOssService(String bucketName, OSS ossClient, BaseOssService baseOssService) {
+        this.bucketName = bucketName;
+        this.ossClient = ossClient;
+        this.baseOssService = baseOssService;
+        this.scheduledThreadPoolExecutor = null;
+    }
+
     @Override
     public PlatformOSS getPlatform() {
         return PlatformOSS.ALIYUN;
@@ -521,6 +528,7 @@ public class AliyunOssService implements IOssService {
             // 取消分片上传。
             AbortMultipartUploadRequest abortMultipartUploadRequest = new AbortMultipartUploadRequest(bucketName, objectName, uploadId);
             ossClient.abortMultipartUpload(abortMultipartUploadRequest);
+            baseOssService.removeUploadIdCache(objectName, uploadId);
         } catch (OSSException oe) {
             log.error(oe.getMessage(), oe);
         } catch (ClientException ce) {
@@ -538,6 +546,7 @@ public class AliyunOssService implements IOssService {
                 new CompleteMultipartUploadRequest(bucketName, objectName, uploadId, partETags);
         // 完成分片上传。
         ossClient.completeMultipartUpload(completeMultipartUploadRequest);
+        baseOssService.removeUploadIdCache(objectName, uploadId);
         baseOssService.onUploadSuccess(objectName, totalSize);
     }
 
@@ -553,6 +562,7 @@ public class AliyunOssService implements IOssService {
                 new CompleteMultipartUploadRequest(bucketName, objectName, uploadId, partETags);
         // 完成分片上传。
         ossClient.completeMultipartUpload(completeMultipartUploadRequest);
+        baseOssService.removeUploadIdCache(objectName, uploadId);
         baseOssService.onUploadSuccess(objectName, fileTotalSize);
     }
 

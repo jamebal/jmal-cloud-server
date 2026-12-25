@@ -17,6 +17,7 @@ import com.jmal.clouddisk.service.impl.UserLoginHolder;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import com.jmal.clouddisk.util.UrlEncodingChecker;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -45,6 +46,10 @@ import java.util.Map;
 @Tag(name = "OSS管理")
 @RequiredArgsConstructor
 public class OssController {
+
+    static final int MAX_MULTIPART_PARTS = 10_000;
+    private static final int MAX_ENCODED_OBJECT_PATH_LENGTH =
+            (UploadPaths.MAX_PATH_BYTES + UploadPaths.MAX_SEGMENT_BYTES * 2) * 3 + 3;
 
     private final OssConfigService ossConfigService;
 
@@ -116,6 +121,9 @@ public class OssController {
     @Permission("cloud:file:upload")
     public ResponseResult<Map<Integer, String>> getMultipartPresignUrls(@RequestParam String objectName, @RequestParam String uploadId, @RequestParam int totalParts) {
         Result result = getResult(objectName);
+        if (totalParts < 1 || totalParts > MAX_MULTIPART_PARTS) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "分片数量必须在1到10000之间");
+        }
         Map<Integer, String> urls = result.ossService().getPresignedUploadPartUrls(result.realityObjectName, uploadId, totalParts, 3600);
         return ResultUtil.success(urls);
     }
@@ -152,19 +160,21 @@ public class OssController {
         if (CharSequenceUtil.isBlank(username)) {
             throw new CommonException(ExceptionType.LOGIN_EXCEPTION);
         }
-        if (CharSequenceUtil.isBlank(objectName)) {
+        if (CharSequenceUtil.isBlank(objectName) || objectName.length() > MAX_ENCODED_OBJECT_PATH_LENGTH) {
             throw invalidObjectPath();
         }
 
         // 按同一组路径段校验挂载点并提取 key，不进行路径归一化或二次解码。
         String[] segments = (objectName.startsWith("/") ? objectName.substring(1) : objectName).split("/", -1);
-        if (segments.length < 3) {
+        if (segments.length < 3 || segments.length - 2 > UploadPaths.MAX_PATH_DEPTH) {
             throw invalidObjectPath();
         }
         for (int i = 0; i < segments.length; i++) {
             String segment = decodeObjectPathSegment(segments[i]);
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment) || segment.indexOf('/') >= 0
                     || segment.indexOf('\\') >= 0 || segment.indexOf('\0') >= 0
+                    || segment.length() > UploadPaths.MAX_SEGMENT_BYTES
+                    || segment.getBytes(StandardCharsets.UTF_8).length > UploadPaths.MAX_SEGMENT_BYTES
                     || UrlEncodingChecker.isUrlEncoded(segment)) {
                 throw invalidObjectPath();
             }
@@ -172,7 +182,9 @@ public class OssController {
         }
 
         String realityObjectName = String.join("/", Arrays.copyOfRange(segments, 2, segments.length));
-        if (CharSequenceUtil.isBlank(segments[1]) || CharSequenceUtil.isBlank(realityObjectName)) {
+        if (CharSequenceUtil.isBlank(segments[1]) || CharSequenceUtil.isBlank(realityObjectName)
+                || realityObjectName.length() > UploadPaths.MAX_PATH_BYTES
+                || realityObjectName.getBytes(StandardCharsets.UTF_8).length > UploadPaths.MAX_PATH_BYTES) {
             throw invalidObjectPath();
         }
         if (!username.equals(segments[0])) {

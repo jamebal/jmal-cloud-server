@@ -74,6 +74,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -110,12 +111,23 @@ public class WebOssService {
 
     private final IShareDAO shareDAO;
 
+    static final long LIST_PARTS_CACHE_MAX_SIZE = 2048;
+    private static final Duration LIST_PARTS_CACHE_EXPIRE_AFTER_ACCESS = Duration.ofHours(6);
+    static final int MAX_OSS_PARTS = 10_000;
+
     /***
      * 断点恢复上传缓存(已上传的分片缓存)
      * key: uploadId
      * value: 已上传的分片号列表
      */
-    private static final Cache<String, CopyOnWriteArrayList<Integer>> LIST_PARTS_CACHE = Caffeine.newBuilder().build();
+    private static final Cache<String, CopyOnWriteArrayList<Integer>> LIST_PARTS_CACHE = Caffeine.newBuilder()
+            .maximumSize(LIST_PARTS_CACHE_MAX_SIZE)
+            .expireAfterAccess(LIST_PARTS_CACHE_EXPIRE_AFTER_ACCESS)
+            .build();
+
+    static Cache<String, CopyOnWriteArrayList<Integer>> getListPartsCache() {
+        return LIST_PARTS_CACHE;
+    }
 
     public List<Map<String, String>> getPlatformList() {
         List<Map<String, String>> maps = new ArrayList<>(PlatformOSS.values().length);
@@ -399,15 +411,18 @@ public class WebOssService {
 
     public UploadResponse checkChunk(String ossPath, Path prePth, UploadApiParamDTO upload) {
         UploadResponse uploadResponse = new UploadResponse();
+        int totalChunks = validateTotalChunks(upload.getTotalChunks());
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
         String uploadId = ossService.getUploadId(objectName);
+        if (CharSequenceUtil.isBlank(uploadId)) {
+            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "初始化分片上传失败");
+        }
         // 已上传的分片号
-        List<Integer> chunks = LIST_PARTS_CACHE.get(uploadId, _ -> ossService.getListParts(objectName, uploadId));
+        CopyOnWriteArrayList<Integer> chunks = getCachedParts(ossService, objectName, uploadId);
         // 返回已存在的分片
         uploadResponse.setResume(chunks);
-        assert chunks != null;
-        if (upload.getTotalChunks() == chunks.size()) {
+        if (totalChunks == chunks.size()) {
             // 文件不存在,并且已经上传了所有的分片,则合并保存文件
             ossService.completeMultipartUpload(objectName, uploadId, upload.getTotalSize());
             // 清除缓存
@@ -427,11 +442,17 @@ public class WebOssService {
 
     public UploadResponse mergeFile(String ossPath, Path prePth, UploadApiParamDTO upload) {
         UploadResponse uploadResponse = new UploadResponse();
+        if (upload.getTotalChunks() != null) {
+            validateTotalChunks(upload.getTotalChunks());
+        }
 
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
         String uploadId = ossService.getUploadId(objectName);
-        ossService.completeMultipartUpload(objectName, ossService.getUploadId(objectName), upload.getTotalSize());
+        if (CharSequenceUtil.isBlank(uploadId)) {
+            throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
+        }
+        ossService.completeMultipartUpload(objectName, uploadId, upload.getTotalSize());
         // 清除缓存
         removeListPartsCache(uploadId);
         webOssCommonService.notifyCreateFile(upload.getUsername(), objectName, WebOssCommonService.getOssRootFolderName(ossPath));
@@ -447,19 +468,26 @@ public class WebOssService {
      * @param uploadId uploadId
      */
     private static void removeListPartsCache(String uploadId) {
-        LIST_PARTS_CACHE.invalidate(uploadId);
+        if (uploadId != null) {
+            LIST_PARTS_CACHE.invalidate(uploadId);
+        }
     }
 
     public UploadResponse upload(String ossPath, Path prePth, UploadApiParamDTO upload) throws IOException {
         UploadResponse uploadResponse = new UploadResponse();
 
+        Integer currentChunkSize = upload.getCurrentChunkSize();
+        Long totalSize = upload.getTotalSize();
+        MultipartFile file = upload.getFile();
+        if (currentChunkSize == null || totalSize == null || file == null || currentChunkSize < 0
+                || currentChunkSize.longValue() > totalSize) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+        }
+
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
 
-        int currentChunkSize = upload.getCurrentChunkSize();
-        long totalSize = upload.getTotalSize();
-        MultipartFile file = upload.getFile();
-        if (currentChunkSize == totalSize) {
+        if (currentChunkSize.longValue() == totalSize) {
             // 没有分片,直接存
             try (InputStream inputStream = file.getInputStream()) {
                 ossService.uploadFile(inputStream, objectName, currentChunkSize);
@@ -468,32 +496,68 @@ public class WebOssService {
             FileDocument fileDocument = getFileDocumentByOssPath(ossPath, upload, objectName);
             webOssCommonService.afterUploadComplete(objectName, ossPath, fileDocument);
         } else {
+            int totalChunks = validateTotalChunks(upload.getTotalChunks());
+            int chunkNumber = validateChunkNumber(upload.getChunkNumber(), totalChunks);
             // 上传分片
             String uploadId = ossService.getUploadId(objectName);
+            if (CharSequenceUtil.isBlank(uploadId)) {
+                uploadResponse.setUpload(false);
+                return uploadResponse;
+            }
 
             // 已上传的分片号列表
-            CopyOnWriteArrayList<Integer> chunks = LIST_PARTS_CACHE.get(uploadId, _ -> ossService.getListParts(objectName, uploadId));
+            CopyOnWriteArrayList<Integer> chunks = getCachedParts(ossService, objectName, uploadId);
 
             // 上传本次的分片
-            boolean success = ossService.uploadPart(file.getInputStream(), objectName, currentChunkSize, upload.getChunkNumber(), uploadId);
+            boolean success;
+            try (InputStream inputStream = file.getInputStream()) {
+                success = ossService.uploadPart(inputStream, objectName, currentChunkSize, chunkNumber, uploadId);
+            }
             if (!success) {
                 // 上传分片失败
                 uploadResponse.setUpload(false);
                 return uploadResponse;
             }
 
-            // 加入缓存
-            if (chunks != null) {
-                chunks.add(upload.getChunkNumber());
-                LIST_PARTS_CACHE.put(uploadId, chunks);
-                // 检测是否已经上传完了所有分片,上传完了则需要合并
-                if (chunks.size() == upload.getTotalChunks()) {
-                    uploadResponse.setMerge(true);
-                }
+            // 去重写入缓存，避免重复上传同一分片号导致列表膨胀
+            chunks.addIfAbsent(chunkNumber);
+            LIST_PARTS_CACHE.put(uploadId, chunks);
+            // 检测是否已经上传完了所有分片,上传完了则需要合并
+            if (chunks.size() == totalChunks) {
+                uploadResponse.setMerge(true);
             }
         }
         uploadResponse.setUpload(true);
         return uploadResponse;
+    }
+
+    private static CopyOnWriteArrayList<Integer> getCachedParts(IOssService ossService, String objectName, String uploadId) {
+        return LIST_PARTS_CACHE.get(uploadId, _ -> {
+            CopyOnWriteArrayList<Integer> loaded = ossService.getListParts(objectName, uploadId);
+            CopyOnWriteArrayList<Integer> deduplicated = new CopyOnWriteArrayList<>();
+            if (loaded != null) {
+                for (Integer partNumber : loaded) {
+                    if (partNumber != null) {
+                        deduplicated.addIfAbsent(partNumber);
+                    }
+                }
+            }
+            return deduplicated;
+        });
+    }
+
+    private static int validateTotalChunks(Integer totalChunks) {
+        if (totalChunks == null || totalChunks < 1 || totalChunks > MAX_OSS_PARTS) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "分片总数必须在1到10000之间");
+        }
+        return totalChunks;
+    }
+
+    private static int validateChunkNumber(Integer chunkNumber, int totalChunks) {
+        if (chunkNumber == null || chunkNumber < 1 || chunkNumber > totalChunks) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "非法的分片序号");
+        }
+        return chunkNumber;
     }
 
     public String mkdir(String ossPath, Path prePth) {

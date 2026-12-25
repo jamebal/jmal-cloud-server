@@ -7,6 +7,7 @@ import com.jmal.clouddisk.model.file.FileDocument;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -17,12 +18,17 @@ import java.util.Objects;
 /** Path rules shared by chunk, single-file and share uploads. Paths passed here are already decoded. */
 public final class UploadPaths {
 
+    public static final int MAX_SEGMENT_BYTES = 255;
+    public static final int MAX_PATH_BYTES = 1024;
+    public static final int MAX_PATH_DEPTH = 32;
+
     private UploadPaths() {
     }
 
     public static String segment(String name) {
         if (name == null || name.isBlank() || name.equals(".") || name.equals("..")
                 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0
+                || name.length() > MAX_SEGMENT_BYTES || utf8Length(name) > MAX_SEGMENT_BYTES
                 || name.chars().anyMatch(Character::isISOControl)) {
             throw invalidPath();
         }
@@ -37,31 +43,45 @@ public final class UploadPaths {
         if (name != null && !relative.getFileName().toString().equals(segment(name))) {
             throw invalidPath();
         }
-        return directory(upload.getCurrentDirectory()).resolve(relative);
+        return validatePathLimits(directory(upload.getCurrentDirectory()).resolve(relative));
     }
 
     public static Path folder(UploadApiParamDTO upload) {
         String folderPath = upload.getFolderPath();
         Path base = directory(upload.getCurrentDirectory());
-        return (folderPath.isEmpty() ? base : base.resolve(relative(folderPath))).resolve(segment(upload.getFilename()));
+        return validatePathLimits((folderPath.isEmpty() ? base : base.resolve(relative(folderPath)))
+                .resolve(segment(upload.getFilename())));
     }
 
     public static Path relative(String value) {
-        if (value == null || value.isEmpty()) {
+        if (value == null || value.isEmpty() || value.length() > MAX_PATH_BYTES + 1) {
             throw invalidPath();
         }
         String path = value.replace(File.separatorChar, '/');
         if (path.startsWith("/")) {
             throw invalidPath();
         }
-        for (String name : path.split("/")) {
+        if (path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+            if (path.isEmpty() || path.endsWith("/")) {
+                throw invalidPath();
+            }
+        }
+        if (utf8Length(path) > MAX_PATH_BYTES) {
+            throw invalidPath();
+        }
+        String[] segments = path.split("/", -1);
+        if (segments.length > MAX_PATH_DEPTH) {
+            throw invalidPath();
+        }
+        for (String name : segments) {
             segment(name);
         }
         return Path.of(path);
     }
 
     public static Path directory(String value) {
-        if (value == null) {
+        if (value == null || value.length() > MAX_PATH_BYTES + 2) {
             throw invalidPath();
         }
         String path = value.replace(File.separatorChar, '/');
@@ -129,6 +149,21 @@ public final class UploadPaths {
             }
         }
         return null;
+    }
+
+    private static Path validatePathLimits(Path path) {
+        String normalized = path.toString().replace(File.separatorChar, '/');
+        if (normalized.isEmpty()) {
+            return path;
+        }
+        if (path.getNameCount() > MAX_PATH_DEPTH || utf8Length(normalized) > MAX_PATH_BYTES) {
+            throw invalidPath();
+        }
+        return path;
+    }
+
+    private static int utf8Length(String value) {
+        return value.getBytes(StandardCharsets.UTF_8).length;
     }
 
     private static CommonException invalidPath() {
