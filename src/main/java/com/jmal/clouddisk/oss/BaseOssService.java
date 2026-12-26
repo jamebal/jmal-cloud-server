@@ -24,8 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -38,6 +38,9 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 public class BaseOssService {
+
+    static final long UPDATE_ID_CACHE_MAX_SIZE = 2048;
+    private static final Duration UPDATE_ID_CACHE_EXPIRE_AFTER_ACCESS = Duration.ofHours(6);
 
     private final FileProperties fileProperties;
     /**
@@ -72,7 +75,7 @@ public class BaseOssService {
      */
     private final Cache<String, Path> waitingUploadCache;
 
-    private final Map<String, String> updateIdCache = new ConcurrentHashMap<>();
+    private final Cache<String, String> updateIdCache;
 
     private final Set<String> objectNameLock = new CopyOnWriteArraySet<>();
 
@@ -94,22 +97,46 @@ public class BaseOssService {
         this.tempFileCache = Caffeine.newBuilder().build();
         this.tempFileListCache = Caffeine.newBuilder().build();
         this.waitingUploadCache = Caffeine.newBuilder().build();
+        this.updateIdCache = Caffeine.newBuilder()
+                .maximumSize(UPDATE_ID_CACHE_MAX_SIZE)
+                .expireAfterAccess(UPDATE_ID_CACHE_EXPIRE_AFTER_ACCESS)
+                .build();
         log.info("{}配置加载成功, bucket: {}, username: {}, {}", ossService.getPlatform().getValue(), bucketName, ossConfigDTO.getUsername(), ossService.hashCode());
     }
 
     public String getUploadId(String objectName) {
-        String uploadId;
-        if (updateIdCache.containsKey(objectName)) {
-            uploadId = updateIdCache.get(objectName);
-        } else {
-            uploadId = ossService.initiateMultipartUpload(objectName);
-            updateIdCache.put(objectName, uploadId);
+        if (objectName == null) {
+            return null;
         }
-        return uploadId;
+        return updateIdCache.get(objectName, key -> {
+            String uploadId = ossService.initiateMultipartUpload(key);
+            return CharSequenceUtil.isBlank(uploadId) ? null : uploadId;
+        });
     }
 
     public void setUpdateIdCache(String objectName, String uploadId) {
+        if (objectName == null || CharSequenceUtil.isBlank(uploadId)) {
+            return;
+        }
         updateIdCache.put(objectName, uploadId);
+    }
+
+    public void removeUploadIdCache(String objectName, String uploadId) {
+        if (objectName == null || uploadId == null) {
+            return;
+        }
+        updateIdCache.asMap().remove(objectName, uploadId);
+    }
+
+    public void removeUploadIdCache(String objectName) {
+        if (objectName == null) {
+            return;
+        }
+        updateIdCache.invalidate(objectName);
+    }
+
+    Cache<String, String> getUpdateIdCache() {
+        return updateIdCache;
     }
 
     /**

@@ -1,6 +1,5 @@
 package com.jmal.clouddisk.office;
 
-import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.jwt.JWT;
 import cn.hutool.jwt.signers.JWTSigner;
@@ -13,6 +12,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.crypto.encrypt.TextEncryptor;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 @Service
@@ -25,7 +25,7 @@ public class OfficeConfigService {
 
     private volatile OfficeConfigDTO officeConfigDTO;
 
-    private OfficeConfigDTO getOfficeConfigCache() {
+    OfficeConfigDTO getOfficeConfigCache() {
         if (officeConfigDTO == null) {
             synchronized (this) {
                 if (officeConfigDTO == null) {
@@ -41,12 +41,11 @@ public class OfficeConfigService {
         return officeConfigDTO;
     }
 
-    public String createOfficeToken(final Map<String, Object> payloadClaims) {
-        String secret = officeConfigDTO.getSecret();
+    static String createOfficeToken(final Map<String, Object> payloadClaims, String secret) {
         if (StrUtil.isBlank(secret)) {
             return "";
         }
-        final JWTSigner signer = JWTSignerUtil.hs256(secret.getBytes());
+        final JWTSigner signer = JWTSignerUtil.hs256(secret.getBytes(StandardCharsets.UTF_8));
         JWT jwt = JWT.create().addPayloads(payloadClaims);
         return jwt.sign(signer);
     }
@@ -64,24 +63,16 @@ public class OfficeConfigService {
         return officeConfigVO;
     }
 
-    public void setOfficeConfig(OfficeConfigDTO officeConfigDTO) {
-        OfficeConfigDO officeConfigDO = officeConfigDTO.toOfficeConfigDO(textEncryptor);
-        officeConfigDAO.upsert(officeConfigDO);
-
-        // 重置缓存的密钥，使其在下次访问时重新加载
-        synchronized (this) {
-            this.officeConfigDTO.setDocumentServer(officeConfigDTO.getDocumentServer());
-            this.officeConfigDTO.setCallbackServer(officeConfigDTO.getCallbackServer());
-            this.officeConfigDTO.setFormat(officeConfigDTO.getFormat());
-            this.officeConfigDTO.setTokenEnabled(StrUtil.isNotBlank(officeConfigDTO.getSecret()));
-            if (Constants.VO_KEY.equals(officeConfigDTO.getSecret())) {
-                return;
-            }
-            if (BooleanUtil.isTrue(this.officeConfigDTO.isTokenEnabled())) {
-                this.officeConfigDTO.setSecret(officeConfigDTO.getSecret());
-            } else {
-                this.officeConfigDTO.setSecret(null);
-            }
-        }
+    public synchronized void setOfficeConfig(OfficeConfigDTO updated) {
+        String secret = Constants.VO_KEY.equals(updated.getSecret())
+                ? getOfficeConfigCache().getSecret() : updated.getSecret();
+        OfficeConfigDTO snapshot = new OfficeConfigDTO();
+        snapshot.setDocumentServer(updated.getDocumentServer());
+        snapshot.setCallbackServer(updated.getCallbackServer());
+        snapshot.setFormat(updated.getFormat());
+        snapshot.setTokenEnabled(StrUtil.isNotBlank(secret));
+        snapshot.setSecret(secret);
+        officeConfigDAO.upsert(snapshot.toOfficeConfigDO(textEncryptor));
+        officeConfigDTO = snapshot;
     }
 }

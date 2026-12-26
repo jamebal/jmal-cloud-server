@@ -54,9 +54,17 @@ public class TrashDAOImpl implements ITrashDAO {
     }
 
     @Override
-    public FileDocument findAndRemoveById(String trashFileId) {
+    public List<String> findIdsByUserIdAndIdIn(String userId, List<String> fileIds) {
+        Query query = Query.query(Criteria.where(IUserService.USER_ID).is(userId).and("_id").in(fileIds));
+        query.fields().include("_id");
+        return mongoTemplate.find(query, Trash.class, CommonFileService.TRASH_COLLECTION_NAME)
+                .stream().map(Trash::getId).toList();
+    }
+
+    @Override
+    public FileDocument findAndRemoveByUserIdAndId(String userId, String trashFileId) {
         Query query = new Query();
-        query.addCriteria(Criteria.where("_id").is(trashFileId));
+        query.addCriteria(Criteria.where(IUserService.USER_ID).is(userId).and("_id").is(trashFileId));
         return mongoTemplate.findAndRemove(query, FileDocument.class, CommonFileService.TRASH_COLLECTION_NAME);
     }
 
@@ -70,9 +78,9 @@ public class TrashDAOImpl implements ITrashDAO {
     }
 
     @Override
-    public List<FileBaseDTO> findAllFileBaseDTOAndRemoveByIdIn(List<String> fileIds) {
+    public List<FileBaseDTO> findAllFileBaseDTOAndRemoveByUserIdAndIdIn(String userId, List<String> fileIds) {
         Query query = new Query();
-        query.addCriteria(Criteria.where("_id").in(fileIds));
+        query.addCriteria(Criteria.where(IUserService.USER_ID).is(userId).and("_id").in(fileIds));
         return mongoTemplate.findAllAndRemove(query, FileBaseDTO.class, CommonFileService.TRASH_COLLECTION_NAME);
     }
 

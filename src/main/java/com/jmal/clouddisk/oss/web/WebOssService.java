@@ -8,7 +8,6 @@ import cn.hutool.core.io.file.PathUtil;
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.ReUtil;
-import cn.hutool.crypto.SecureUtil;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.jmal.clouddisk.config.FileProperties;
@@ -40,6 +39,7 @@ import com.jmal.clouddisk.service.impl.MessageService;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileContentTypeUtils;
 import com.jmal.clouddisk.util.FileNameUtils;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.ImageExifUtil;
 import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.ResponseResult;
@@ -53,31 +53,34 @@ import org.apache.catalina.connector.ClientAbortException;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.URLEncoder;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -86,6 +89,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @Slf4j
 @RequiredArgsConstructor
 public class WebOssService {
+
+    private static final List<String> PROXY_REQUEST_HEADERS = List.of(HttpHeaders.RANGE, HttpHeaders.IF_RANGE,
+            HttpHeaders.IF_MATCH, HttpHeaders.IF_NONE_MATCH, HttpHeaders.IF_MODIFIED_SINCE, HttpHeaders.IF_UNMODIFIED_SINCE);
 
     private final WebOssCommonService webOssCommonService;
 
@@ -105,12 +111,23 @@ public class WebOssService {
 
     private final IShareDAO shareDAO;
 
+    static final long LIST_PARTS_CACHE_MAX_SIZE = 2048;
+    private static final Duration LIST_PARTS_CACHE_EXPIRE_AFTER_ACCESS = Duration.ofHours(6);
+    static final int MAX_OSS_PARTS = 10_000;
+
     /***
      * 断点恢复上传缓存(已上传的分片缓存)
      * key: uploadId
      * value: 已上传的分片号列表
      */
-    private static final Cache<String, CopyOnWriteArrayList<Integer>> LIST_PARTS_CACHE = Caffeine.newBuilder().build();
+    private static final Cache<String, CopyOnWriteArrayList<Integer>> LIST_PARTS_CACHE = Caffeine.newBuilder()
+            .maximumSize(LIST_PARTS_CACHE_MAX_SIZE)
+            .expireAfterAccess(LIST_PARTS_CACHE_EXPIRE_AFTER_ACCESS)
+            .build();
+
+    static Cache<String, CopyOnWriteArrayList<Integer>> getListPartsCache() {
+        return LIST_PARTS_CACHE;
+    }
 
     public List<Map<String, String>> getPlatformList() {
         List<Map<String, String>> maps = new ArrayList<>(PlatformOSS.values().length);
@@ -394,15 +411,18 @@ public class WebOssService {
 
     public UploadResponse checkChunk(String ossPath, Path prePth, UploadApiParamDTO upload) {
         UploadResponse uploadResponse = new UploadResponse();
+        int totalChunks = validateTotalChunks(upload.getTotalChunks());
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
         String uploadId = ossService.getUploadId(objectName);
+        if (CharSequenceUtil.isBlank(uploadId)) {
+            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "初始化分片上传失败");
+        }
         // 已上传的分片号
-        List<Integer> chunks = LIST_PARTS_CACHE.get(uploadId, _ -> ossService.getListParts(objectName, uploadId));
+        CopyOnWriteArrayList<Integer> chunks = getCachedParts(ossService, objectName, uploadId);
         // 返回已存在的分片
         uploadResponse.setResume(chunks);
-        assert chunks != null;
-        if (upload.getTotalChunks() == chunks.size()) {
+        if (totalChunks == chunks.size()) {
             // 文件不存在,并且已经上传了所有的分片,则合并保存文件
             ossService.completeMultipartUpload(objectName, uploadId, upload.getTotalSize());
             // 清除缓存
@@ -422,11 +442,17 @@ public class WebOssService {
 
     public UploadResponse mergeFile(String ossPath, Path prePth, UploadApiParamDTO upload) {
         UploadResponse uploadResponse = new UploadResponse();
+        if (upload.getTotalChunks() != null) {
+            validateTotalChunks(upload.getTotalChunks());
+        }
 
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
         String uploadId = ossService.getUploadId(objectName);
-        ossService.completeMultipartUpload(objectName, ossService.getUploadId(objectName), upload.getTotalSize());
+        if (CharSequenceUtil.isBlank(uploadId)) {
+            throw new CommonException(ExceptionType.FAIL_MERGE_FILE);
+        }
+        ossService.completeMultipartUpload(objectName, uploadId, upload.getTotalSize());
         // 清除缓存
         removeListPartsCache(uploadId);
         webOssCommonService.notifyCreateFile(upload.getUsername(), objectName, WebOssCommonService.getOssRootFolderName(ossPath));
@@ -442,19 +468,26 @@ public class WebOssService {
      * @param uploadId uploadId
      */
     private static void removeListPartsCache(String uploadId) {
-        LIST_PARTS_CACHE.invalidate(uploadId);
+        if (uploadId != null) {
+            LIST_PARTS_CACHE.invalidate(uploadId);
+        }
     }
 
     public UploadResponse upload(String ossPath, Path prePth, UploadApiParamDTO upload) throws IOException {
         UploadResponse uploadResponse = new UploadResponse();
 
+        Integer currentChunkSize = upload.getCurrentChunkSize();
+        Long totalSize = upload.getTotalSize();
+        MultipartFile file = upload.getFile();
+        if (currentChunkSize == null || totalSize == null || file == null || currentChunkSize < 0
+                || currentChunkSize.longValue() > totalSize) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE);
+        }
+
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
 
-        int currentChunkSize = upload.getCurrentChunkSize();
-        long totalSize = upload.getTotalSize();
-        MultipartFile file = upload.getFile();
-        if (currentChunkSize == totalSize) {
+        if (currentChunkSize.longValue() == totalSize) {
             // 没有分片,直接存
             try (InputStream inputStream = file.getInputStream()) {
                 ossService.uploadFile(inputStream, objectName, currentChunkSize);
@@ -463,32 +496,68 @@ public class WebOssService {
             FileDocument fileDocument = getFileDocumentByOssPath(ossPath, upload, objectName);
             webOssCommonService.afterUploadComplete(objectName, ossPath, fileDocument);
         } else {
+            int totalChunks = validateTotalChunks(upload.getTotalChunks());
+            int chunkNumber = validateChunkNumber(upload.getChunkNumber(), totalChunks);
             // 上传分片
             String uploadId = ossService.getUploadId(objectName);
+            if (CharSequenceUtil.isBlank(uploadId)) {
+                uploadResponse.setUpload(false);
+                return uploadResponse;
+            }
 
             // 已上传的分片号列表
-            CopyOnWriteArrayList<Integer> chunks = LIST_PARTS_CACHE.get(uploadId, _ -> ossService.getListParts(objectName, uploadId));
+            CopyOnWriteArrayList<Integer> chunks = getCachedParts(ossService, objectName, uploadId);
 
             // 上传本次的分片
-            boolean success = ossService.uploadPart(file.getInputStream(), objectName, currentChunkSize, upload.getChunkNumber(), uploadId);
+            boolean success;
+            try (InputStream inputStream = file.getInputStream()) {
+                success = ossService.uploadPart(inputStream, objectName, currentChunkSize, chunkNumber, uploadId);
+            }
             if (!success) {
                 // 上传分片失败
                 uploadResponse.setUpload(false);
                 return uploadResponse;
             }
 
-            // 加入缓存
-            if (chunks != null) {
-                chunks.add(upload.getChunkNumber());
-                LIST_PARTS_CACHE.put(uploadId, chunks);
-                // 检测是否已经上传完了所有分片,上传完了则需要合并
-                if (chunks.size() == upload.getTotalChunks()) {
-                    uploadResponse.setMerge(true);
-                }
+            // 去重写入缓存，避免重复上传同一分片号导致列表膨胀
+            chunks.addIfAbsent(chunkNumber);
+            LIST_PARTS_CACHE.put(uploadId, chunks);
+            // 检测是否已经上传完了所有分片,上传完了则需要合并
+            if (chunks.size() == totalChunks) {
+                uploadResponse.setMerge(true);
             }
         }
         uploadResponse.setUpload(true);
         return uploadResponse;
+    }
+
+    private static CopyOnWriteArrayList<Integer> getCachedParts(IOssService ossService, String objectName, String uploadId) {
+        return LIST_PARTS_CACHE.get(uploadId, _ -> {
+            CopyOnWriteArrayList<Integer> loaded = ossService.getListParts(objectName, uploadId);
+            CopyOnWriteArrayList<Integer> deduplicated = new CopyOnWriteArrayList<>();
+            if (loaded != null) {
+                for (Integer partNumber : loaded) {
+                    if (partNumber != null) {
+                        deduplicated.addIfAbsent(partNumber);
+                    }
+                }
+            }
+            return deduplicated;
+        });
+    }
+
+    private static int validateTotalChunks(Integer totalChunks) {
+        if (totalChunks == null || totalChunks < 1 || totalChunks > MAX_OSS_PARTS) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "分片总数必须在1到10000之间");
+        }
+        return totalChunks;
+    }
+
+    private static int validateChunkNumber(Integer chunkNumber, int totalChunks) {
+        if (chunkNumber == null || chunkNumber < 1 || chunkNumber > totalChunks) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "非法的分片序号");
+        }
+        return chunkNumber;
     }
 
     public String mkdir(String ossPath, Path prePth) {
@@ -504,7 +573,7 @@ public class WebOssService {
     public void rename(String ossPath, String pathName, String newFileName, String operator) {
         boolean isFolder = pathName.endsWith("/");
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        String objectName = pathName.substring(ossPath.length());
+        String objectName = getObjectName(Paths.get(pathName), ossPath, isFolder);
         Path newFilePath = Paths.get(Paths.get(pathName).getParent().toString(), newFileName);
         String destinationObjectName;
         if (!isFolder) {
@@ -610,7 +679,7 @@ public class WebOssService {
     public void delete(String ossPath, List<String> pathNameList) {
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         for (String pathName : pathNameList) {
-            String objectName = pathName.substring(ossPath.length());
+            String objectName = getObjectName(Paths.get(pathName), ossPath, pathName.endsWith("/"));
             // 删除对象
             if (ossService.delete(objectName)) {
                 // 删除文件历史版本，如果有的话
@@ -632,36 +701,44 @@ public class WebOssService {
     }
 
     public ResponseEntity<InputStreamResource> thumbnail(String ossPath, String pathName) {
-        Optional<FileDocument> file = Optional.empty();
-        FileDocument fileDocument = fileDAO.findThumbnailContentInputStreamById(pathName);
-        if (fileDocument != null && fileDocument.getInputStream() != null) {
-            file = Optional.of(fileDocument);
-        } else {
-            IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-            String objectName = pathName.substring(ossPath.length());
-            String tempFileName = SecureUtil.md5(pathName) + Paths.get(pathName).getFileName();
-            File tempFile = Paths.get(fileProperties.getRootDir(), fileProperties.getChunkFileDir(), tempFileName).toFile();
-            try {
-                FileDocument thumbnailDoc = new FileDocument();
-                String suffix = MyFileUtils.extName(tempFile);
-                String contentType = FileContentTypeUtils.getContentType(suffix);
-                if (ImageExifUtil.isImageType(contentType, suffix)) {
-                    InputStream inputStream = ossService.getThumbnail(objectName, 256);
-                    thumbnailDoc.setInputStream(inputStream);
-                } else {
-                    AbstractOssObject abstractOssObject = ossService.getAbstractOssObject(objectName);
-                    if (abstractOssObject != null) {
-                        thumbnailDoc.setContentType(contentType);
-                        thumbnailDoc.setInputStream(abstractOssObject.getInputStream());
-                        thumbnailDoc.setSize(abstractOssObject.getContentLength());
+        FileDocument cached = fileDAO.findThumbnailContentInputStreamById(pathName);
+        if (cached != null && cached.getInputStream() != null) {
+            cached.setInputStream(FileResponsePolicy.generatedImageStream(cached.getInputStream()));
+            return commonFileService.getImageInputStreamResourceEntity(cached);
+        }
+        IOssService ossService = OssConfigService.getOssStorageService(ossPath);
+        String objectName = getObjectName(Paths.get(pathName), ossPath, false);
+        try {
+            FileDocument thumbnail = new FileDocument();
+            thumbnail.setName(getFilenameFromObjectName(objectName));
+            String suffix = FileResponsePolicy.extension(thumbnail.getName());
+            String contentType = FileContentTypeUtils.getContentType(suffix);
+            if (ImageExifUtil.isImageType(contentType, suffix)) {
+                thumbnail.setInputStream(FileResponsePolicy.generatedImageStream(ossService.getThumbnail(objectName, 256)));
+            } else {
+                AbstractOssObject object = ossService.getAbstractOssObject(objectName);
+                if (object != null) {
+                    try {
+                        thumbnail.setName(getFilenameFromObjectName(object.getKey()));
+                        thumbnail.setContentType(object.getContentType());
+                        // Spring closes the stream after writing, so transfer ownership of the OSS object with it.
+                        thumbnail.setInputStream(new FilterInputStream(object.getInputStream()) {
+                            @Override
+                            public void close() throws IOException {
+                                object.close();
+                            }
+                        });
+                    } catch (Exception e) {
+                        object.close();
+                        throw e;
                     }
                 }
-                file = Optional.of(thumbnailDoc);
-            } catch (Exception e) {
-                log.error(e.getMessage(), e);
             }
+            return commonFileService.getImageInputStreamResourceEntity(thumbnail);
+        } catch (Exception e) {
+            log.error(e.getMessage(), e);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
         }
-        return file.map(commonFileService::getImageInputStreamResourceEntity).orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND).build());
     }
 
     public FileIntroVO addFile(String ossPath, Boolean isFolder, Path prePth) {
@@ -722,103 +799,171 @@ public class WebOssService {
         }
     }
 
-    public static String getPresignedUrl(String ossPath, Path prePth, boolean isDownload) {
-        IOssService ossService = OssConfigService.getOssStorageService(ossPath);
-        String objectName = WebOssService.getObjectName(prePth, ossPath, false);
-        return getPresignedUrl(ossService, objectName, isDownload);
-    }
-
-    private static String getPresignedUrl(IOssService ossService, String objectName, boolean isDownload) {
-        return ossService.getPresignedObjectUrl(objectName, 3600, isDownload);
-    }
-
     public void download(String ossPath, Path prePth, HttpServletRequest request, HttpServletResponse response, String downloadFilename) {
         IOssService ossService = OssConfigService.getOssStorageService(ossPath);
         String objectName = getObjectName(prePth, ossPath, false);
-        if (BooleanUtil.isFalse(ossService.getProxyEnabled())) {
-            // 通过307重定向到oss直链下载
-            String presignedUrl = getPresignedUrl(ossService, objectName, CharSequenceUtil.isNotBlank(downloadFilename));
-            response.setStatus(HttpServletResponse.SC_TEMPORARY_REDIRECT);
-            response.setHeader("Location", presignedUrl);
+        if (redirectExplicitDownload(ossService, objectName, downloadFilename, request, response)) {
             return;
         }
-        try (AbstractOssObject abstractOssObject = ossService.getAbstractOssObject(objectName);
-             InputStream inputStream = abstractOssObject.getInputStream();
-             InputStream inStream = new BufferedInputStream(inputStream, 2048);
-             OutputStream outputStream = response.getOutputStream()) {
-            FileInfo fileInfo = ossService.getFileInfo(objectName);
-            String encodedFilename = URLEncoder.encode(fileInfo.getName(), StandardCharsets.UTF_8);
-            if (CharSequenceUtil.isNotBlank(downloadFilename)) {
-                response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment;filename=\"" + downloadFilename + "\"");
+        String declaredType = (String) request.getAttribute(FileResponsePolicy.DECLARED_TYPE_ATTRIBUTE);
+        String rangeHeader = request.getHeader(HttpHeaders.RANGE);
+        boolean head = HttpMethod.HEAD.matches(request.getMethod());
+        try {
+            if (head || (CharSequenceUtil.isNotBlank(rangeHeader) && request.getHeader(HttpHeaders.IF_RANGE) == null)) {
+                IOssService.ObjectHead metadata = ossService.headObject(objectName);
+                if (metadata == null) {
+                    response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                    return;
+                }
+                if (head) {
+                    storedResponse(metadata.key(), objectName, downloadFilename, declaredType, metadata.contentType()).apply(response);
+                    response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+                    response.setContentLengthLong(metadata.length());
+                    return;
+                }
+                if (sendRange(ossService, objectName, downloadFilename, declaredType, rangeHeader, metadata, response)) {
+                    return;
+                }
             }
-            String suffix = FileUtil.getSuffix(encodedFilename);
-            // 设置响应头
-            response.setContentType(FileContentTypeUtils.getContentType(suffix));
-            long fileSize = abstractOssObject.getContentLength();
-            String range = request.getHeader(HttpHeaders.RANGE);
-            if (CharSequenceUtil.isNotBlank(range)) {
-                // 处理 Range 请求
-                handlerRange(response, ossService, objectName, outputStream, fileSize, range);
-            } else {
-                response.setStatus(HttpServletResponse.SC_OK);
-                response.setContentLengthLong(fileSize);
-                IoUtil.copy(inStream, outputStream);
+            try (AbstractOssObject object = ossService.getAbstractOssObject(objectName)) {
+                if (object == null) {
+                    response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                    return;
+                }
+                storedResponse(object.getKey(), objectName, downloadFilename, declaredType, object.getContentType()).apply(response);
+                response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+                response.setContentLengthLong(object.getContentLength());
+                IoUtil.copy(object.getInputStream(), response.getOutputStream());
             }
-        } catch (ClientAbortException ignored) {
-            // ignored error
-        } catch (IOException e) {
-            log.error(e.getMessage());
-        }
-    }
-
-    /**
-     * 处理 Range 请求
-     *
-     * @param response     HttpServletResponse
-     * @param ossService   IOssService
-     * @param objectName   objectName
-     * @param outputStream response OutputStream
-     * @param fileSize     文件总大小
-     * @param range        header range 的 值
-     */
-    private void handlerRange(HttpServletResponse response, IOssService ossService, String objectName, OutputStream outputStream, long fileSize, String range) {
-        long[] ranges = parseRange(range, fileSize);
-        long start = ranges[0];
-        long end = ranges[1] == -1 ? fileSize - 1 : ranges[1];
-        try (AbstractOssObject rangeObject = ossService.getAbstractOssObject(objectName, start, end);
-             InputStream rangeIn = rangeObject.getInputStream()) {
-            response.setStatus(HttpServletResponse.SC_PARTIAL_CONTENT);
-            String contentRange = "bytes " + start + "-" + end + "/" + fileSize;
-            response.setHeader(HttpHeaders.CONTENT_RANGE, contentRange);
-            long length = end - start + 1;
-            response.setContentLengthLong(length);
-            IoUtil.copy(rangeIn, outputStream);
         } catch (ClientAbortException | IORuntimeException ignored) {
-            // ignored error
-        } catch (Exception e) {
+            // Client closed the stream.
+        } catch (IOException e) {
             log.error(e.getMessage(), e);
         }
     }
 
-    private long[] parseRange(String range, long contentLength) {
-        String[] parts = range.substring("bytes=".length()).split("-");
-        long start = parseLong(parts[0], 0L);
-        long end = parseLong(parts.length > 1 ? parts[1] : "", contentLength - 1);
-        if (end < start) {
-            end = start;
+    private boolean sendRange(IOssService ossService, String objectName, String downloadFilename, String declaredType,
+            String rangeHeader, IOssService.ObjectHead metadata, HttpServletResponse response) throws IOException {
+        var base = storedResponse(metadata.key(), objectName, downloadFilename, declaredType, metadata.contentType());
+        long start;
+        long end;
+        try {
+            List<HttpRange> ranges = HttpRange.parseRanges(rangeHeader);
+            if (ranges.size() != 1) {
+                // This backend serves one range per object request. Multi-range requests get a full response.
+                return false;
+            }
+            start = ranges.getFirst().getRangeStart(metadata.length());
+            end = ranges.getFirst().getRangeEnd(metadata.length());
+            if (start >= metadata.length() || end < start) {
+                throw new IllegalArgumentException("Unsatisfiable range");
+            }
+        } catch (IllegalArgumentException invalidRange) {
+            base.apply(response);
+            response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+            response.setStatus(HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE);
+            response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes */" + metadata.length());
+            return true;
         }
-        return new long[]{start, end};
+        try (AbstractOssObject region = ossService.getAbstractOssObject(objectName, start, end)) {
+            if (region == null) {
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                return true;
+            }
+            // The object may have changed between HEAD and GET. Check the actual region as well.
+            var representation = base.forcedDownload() ? base : storedResponse(region.getKey(), objectName, downloadFilename,
+                    declaredType, metadata.contentType(), region.getContentType());
+            representation.apply(response);
+            response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+            response.setStatus(HttpServletResponse.SC_PARTIAL_CONTENT);
+            response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + metadata.length());
+            response.setContentLengthLong(end - start + 1);
+            IoUtil.copy(region.getInputStream(), response.getOutputStream());
+            return true;
+        }
     }
 
-    private long parseLong(String value, long defaultValue) {
-        if (value == null || value.isEmpty()) {
-            return defaultValue;
+    private boolean redirectExplicitDownload(IOssService ossService, String key, String filename,
+            HttpServletRequest request, HttpServletResponse response) {
+        if (filename == null || !HttpMethod.GET.matches(request.getMethod()) || !"download".equals(request.getParameter("o"))
+                || PROXY_REQUEST_HEADERS.stream().anyMatch(header -> request.getHeader(header) != null)
+                || !Boolean.FALSE.equals(ossService.getProxyEnabled())) {
+            return false;
         }
         try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException e) {
-            return defaultValue;
+            URI target = ossService.presignBrowserAttachment(key, filename);
+            if (target == null || !isUnambiguousExternalDownload(target, request)) {
+                return false;
+            }
+            FileResponsePolicy.attachment(filename).apply(response);
+            response.setHeader("Referrer-Policy", "no-referrer");
+            response.setStatus(HttpServletResponse.SC_TEMPORARY_REDIRECT);
+            response.setHeader(HttpHeaders.LOCATION, target.toASCIIString());
+            return true;
+        } catch (RuntimeException invalidTarget) {
+            // Signing failed or an authority could not be verified: stream through the application.
+            return false;
         }
+    }
+
+    private static boolean isUnambiguousExternalDownload(URI target, HttpServletRequest request) {
+        String host = target.getHost();
+        if (!"https".equalsIgnoreCase(target.getScheme()) || host == null || target.getUserInfo() != null
+                || target.getFragment() != null || target.getRawQuery() == null || (target.getPort() != -1 && target.getPort() != 443)
+                || CharSequenceUtil.isBlank(request.getServerName()) || sameHost(request.getServerName(), host)) {
+            return false;
+        }
+        // Native forwarded-header handling may leave the servlet server name as the internal vhost. Also
+        // compare raw/public authorities, including multiple proxy hops; reject ambiguous authority syntax.
+        for (String header : List.of(HttpHeaders.HOST, "X-Forwarded-Host")) {
+            for (String values : Collections.list(request.getHeaders(header))) {
+                for (String authority : values.split(",", -1)) {
+                    if (!differentHost(authority, host)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (String values : Collections.list(request.getHeaders("Forwarded"))) {
+            for (String pair : values.split("[,;]", -1)) {
+                int separator = pair.indexOf('=');
+                if (separator < 1) {
+                    return false;
+                }
+                if ("host".equalsIgnoreCase(pair.substring(0, separator).trim())) {
+                    String authority = pair.substring(separator + 1).trim();
+                    if (authority.length() > 1 && authority.startsWith("\"") && authority.endsWith("\"")) {
+                        authority = authority.substring(1, authority.length() - 1);
+                    }
+                    if (!differentHost(authority, host)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean differentHost(String authority, String targetHost) {
+        URI origin = URI.create("https://" + authority.trim());
+        return origin.getHost() != null && origin.getUserInfo() == null && origin.getRawPath().isEmpty()
+                && origin.getRawQuery() == null && origin.getFragment() == null && !sameHost(origin.getHost(), targetHost);
+    }
+
+    private static boolean sameHost(String first, String second) {
+        return first.toLowerCase(Locale.ROOT).replaceFirst("\\.$", "")
+                .equals(second.toLowerCase(Locale.ROOT).replaceFirst("\\.$", ""));
+    }
+
+    private FileResponsePolicy.Representation storedResponse(String storedKey, String objectName,
+            String downloadFilename, String... declarations) {
+        String storedName = getFilenameFromObjectName(storedKey);
+        String requestedName = getFilenameFromObjectName(objectName);
+        String name = downloadFilename != null ? downloadFilename : requestedName;
+        var type = FileResponsePolicy.stored(storedName, false, declarations);
+        var requested = FileResponsePolicy.stored(requestedName, false, declarations);
+        return type.forcedDownload() || requested.forcedDownload() || !type.type().equals(requested.type())
+                ? FileResponsePolicy.attachment(name) : new FileResponsePolicy.Representation(type.type(), downloadFilename, false);
     }
 
     /**

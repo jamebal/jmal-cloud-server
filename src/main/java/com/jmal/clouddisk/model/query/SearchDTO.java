@@ -21,11 +21,6 @@ public class SearchDTO extends QueryBaseDTO implements Reflective {
 
     String id;
 
-    String userId;
-    /**
-     * 挂载盘用户id
-     */
-    String mountUserId;
     /**
      * 要查询的关键字
      */
@@ -109,31 +104,6 @@ public class SearchDTO extends QueryBaseDTO implements Reflective {
      */
     Boolean includeFileContent;
 
-    public String getSearchUserId() {
-        if (CharSequenceUtil.isEmpty(mountUserId)) {
-            return userId;
-        }
-        return isSearchMountSubFolder() ? mountUserId : userId;
-    }
-
-    /**
-     * 是否搜索挂载子目录
-     */
-    public boolean isSearchMountSubFolder() {
-        if (BooleanUtil.isTrue(searchMount)) {
-            return false;
-        }
-        String path = getCurrentDirectory();
-        return CharSequenceUtil.isNotEmpty(folder) && !"/".equals(path);
-    }
-
-    /**
-     * 是否只搜索所有挂载盘
-     */
-    public boolean onlySearchMount() {
-        return BooleanUtil.isTrue(isMount) && !isSearchMountSubFolder();
-    }
-
     public String getCurrentDirectory() {
         if (BooleanUtil.isTrue(searchOverall)) {
             return null;
@@ -149,10 +119,9 @@ public class SearchDTO extends QueryBaseDTO implements Reflective {
         return tagId;
     }
 
-    public SearchOptionHistoryDO toSearchOptionDO() {
+    public SearchOptionHistoryDO toSearchOptionDO(String authenticatedUserId) {
         SearchOptionHistoryDO searchOptionHistoryDO = new SearchOptionHistoryDO();
-        searchOptionHistoryDO.setId(id);
-        searchOptionHistoryDO.setUserId(userId);
+        searchOptionHistoryDO.setUserId(authenticatedUserId);
         searchOptionHistoryDO.setKeyword(keyword);
         searchOptionHistoryDO.setType(type);
         searchOptionHistoryDO.setCurrentDirectory(currentDirectory);

@@ -20,6 +20,7 @@ import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileVersionService;
 import com.jmal.clouddisk.util.FileContentTypeUtils;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.TimeUntils;
 import com.jmal.clouddisk.webdav.MyWebdavServlet;
@@ -29,12 +30,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.InputStreamResource;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -85,29 +86,23 @@ public class CommonFileService {
     protected static final Set<String> FILE_PATH_LOCK = new CopyOnWriteArraySet<>();
 
     public ResponseEntity<InputStreamResource> getImageInputStreamResourceEntity(FileDocument fileDocument) {
-        return getInputStreamResourceEntity(fileDocument, fileDocument.getContentType());
-    }
-
-    public ResponseEntity<InputStreamResource> getInputStreamResourceEntity(FileDocument fileDocument, String contentType) {
-        if (fileDocument != null && fileDocument.getInputStream() != null) {
-            if (CharSequenceUtil.isBlank(contentType)) {
-                contentType = "application/octet-stream";
+        if (fileDocument == null || fileDocument.getInputStream() == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        var stream = fileDocument.getInputStream();
+        try {
+            var representation = FileResponsePolicy.imageOrOriginal(stream, fileDocument.getName(), fileDocument.getContentType());
+            return ResponseEntity.ok().headers(representation.headers()).body(new InputStreamResource(stream));
+        } catch (IOException e) {
+            try {
+                stream.close();
+            } catch (IOException closeFailure) {
+                e.addSuppressed(closeFailure);
             }
-            ResponseEntity.BodyBuilder builder = ResponseEntity.ok();
-            if (contentType.contains("svg")) {
-                if (fileDocument.getSize() != null) {
-                    builder.header(HttpHeaders.CONTENT_LENGTH, String.valueOf(fileDocument.getSize()));
-                }
-            }
-            return builder.header(HttpHeaders.CONTENT_TYPE, contentType)
-                    .header(HttpHeaders.CONNECTION, "close")
-                    .header(HttpHeaders.CACHE_CONTROL, "public, max-age=604800")
-                    .body(new InputStreamResource(fileDocument.getInputStream()));
-        } else {
+            log.warn("Could not read preview image", e);
             return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
         }
     }
-
 
     /***
      * 用户当前目录(跨平台)

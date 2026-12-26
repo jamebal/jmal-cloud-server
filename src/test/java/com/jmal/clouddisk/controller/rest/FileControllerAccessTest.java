@@ -13,6 +13,7 @@ import com.jmal.clouddisk.oss.BucketInfo;
 import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.IShareService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserFileService;
@@ -46,13 +47,15 @@ class FileControllerAccessTest {
     @BeforeEach
     void setUp() {
         ShareFileInterceptor shareInterceptor = new ShareFileInterceptor(shares,
-                mock(PreFileInterceptor.class), login);
+                mock(PreFileInterceptor.class));
         FileInterceptor access = new FileInterceptor(new FileProperties(), files, common, null, shareInterceptor, oss);
         controller = new FileController(files, common, mock(UserFileService.class), oss, login, users,
                 access, new MockHttpServletRequest());
         document = new FileDocument();
         document.setId("victim-file");
         document.setUserId("bob");
+        document.setPath("/");
+        document.setName("file.txt");
         when(common.getById("victim-file")).thenReturn(document);
         when(login.getUserId()).thenReturn("alice");
         when(users.getAvatarByUsername("bob")).thenReturn("victim-file");
@@ -85,17 +88,31 @@ class FileControllerAccessTest {
                 share.setId("share-id");
                 share.setFileId("victim-file");
                 share.setIsPrivacy(scenario.equals("protected") || scenario.equals("mounted"));
-                when(shares.getShare("share-id")).thenReturn(scenario.equals("removed") ? null : share);
-                when(shares.existsMountFile("victim-file", "alice")).thenReturn(scenario.equals("mounted"));
+                if (allowed) {
+                    when(shares.authorizeShare(null, "share-id")).thenReturn(new ShareAccess(share, document));
+                } else {
+                    when(shares.authorizeShare(null, "share-id")).thenThrow(new CommonException(ExceptionType.PERMISSION_DENIED));
+                }
             }
         }
         if (allowed) {
             assertDoesNotThrow(() -> invoke(endpoint));
         } else {
             CommonException exception = assertThrows(CommonException.class, () -> invoke(endpoint));
-            assertEquals((scenario.equals("missing") ? ExceptionType.FILE_NOT_FIND : ExceptionType.ACCESS_FORBIDDEN).getCode(), exception.getCode());
+            assertEquals((scenario.equals("missing") && !endpoint.equals("info")
+                    ? ExceptionType.FILE_NOT_FIND : ExceptionType.ACCESS_FORBIDDEN).getCode(), exception.getCode());
             verifyNoInteractions(files, oss);
         }
+    }
+
+    @Test
+    void publicFileInfoDoesNotRevealAnIndependentShareExtractionCode() {
+        document.setIsPublic(true);
+        document.setExtractionCode("private-code");
+        assertNull(controller.getFileById(document.getId()).getData().getExtractionCode());
+        assertEquals("private-code", document.getExtractionCode());
+        when(login.getUserId()).thenReturn(document.getUserId());
+        assertEquals("private-code", controller.getFileById(document.getId()).getData().getExtractionCode());
     }
 
     private void invoke(String endpoint) {

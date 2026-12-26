@@ -67,7 +67,7 @@ public class DirectFileInterceptor implements HandlerInterceptor {
                 response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
                 return false;
             }
-            fileService.packageDownload(request, response, List.of(fileId), username);
+            fileService.publicPackageDownload(request, response, List.of(fileDocument));
             return false;
         }
         // 构造内部路径

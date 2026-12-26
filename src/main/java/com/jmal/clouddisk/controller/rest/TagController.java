@@ -12,6 +12,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
@@ -31,10 +32,10 @@ public class TagController {
     private TagService tagService;
 
     @Operation(summary = "标签列表")
-    @GetMapping("/tag/list")
+    @GetMapping(value = "/tag/list", produces = MediaType.APPLICATION_JSON_VALUE)
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<List<TagDTO>> list(String userId) {
-        return ResultUtil.success(tagService.list(userId));
+        return ResultUtil.success(tagService.listFileTags());
     }
 
     @Operation(summary = "标签信息")
@@ -43,7 +44,7 @@ public class TagController {
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<TagDTO> tagInfo(@RequestParam String tagId) {
         TagDTO tagDTO = new TagDTO();
-        TagDO tag = tagService.getTagInfo(tagId);
+        TagDO tag = tagService.requireSiteTag(tagId);
         if(tag != null){
             BeanUtils.copyProperties(tag, tagDTO);
         }
@@ -56,6 +57,7 @@ public class TagController {
     @LogOperatingFun
     public ResponseResult<Object> add(@RequestParam String name, @ModelAttribute @Validated TagDTO tagDTO) {
         tagDTO.setName(name);
+        tagDTO.setUserId(null);
         return tagService.add(tagDTO);
     }
 
@@ -65,6 +67,8 @@ public class TagController {
     @LogOperatingFun
     public ResponseResult<Object> update(@RequestParam String name, @ModelAttribute @Validated TagDTO tagDTO) {
         tagDTO.setName(name);
+        tagService.requireSiteTag(tagDTO.getId());
+        tagDTO.setUserId(null);
         return tagService.update(tagDTO);
     }
 
@@ -74,6 +78,7 @@ public class TagController {
     @LogOperatingFun
     public ResponseResult<Object> delete(@RequestParam String[] tagIds) {
         List<String> tagIdList = Arrays.asList(tagIds);
+        tagIdList.forEach(tagService::requireSiteTag);
         tagService.delete(tagIdList);
         return ResultUtil.success();
     }

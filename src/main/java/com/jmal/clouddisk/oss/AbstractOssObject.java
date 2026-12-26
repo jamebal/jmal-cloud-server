@@ -23,4 +23,9 @@ public abstract class AbstractOssObject implements Closeable {
     public abstract FileInfo getFileInfo();
 
     public abstract long getContentLength();
+
+    /** Untrusted declaration from the storage provider, not a response header to copy. */
+    public String getContentType() {
+        return null;
+    }
 }

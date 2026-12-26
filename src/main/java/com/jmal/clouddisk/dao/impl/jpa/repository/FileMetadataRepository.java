@@ -334,11 +334,11 @@ public interface FileMetadataRepository extends JpaRepository<FileMetadataDO, Lo
 
     int countByOssFolderIsNotNull();
 
-    @Query("SELECT new com.jmal.clouddisk.model.file.dto.FileBaseDTO(f.name, f.path, f.userId) " +
+    @Query("SELECT new com.jmal.clouddisk.model.file.dto.FileBaseDTO(f.publicId, f.name, f.path, f.userId, f.isFolder) " +
             "FROM FileMetadataDO f " +
             "WHERE f.publicId IN (" +
             "   SELECT fm.mountFileId FROM FileMetadataDO fm " +
-            "   WHERE fm.userId = :userId AND fm.mountFileId IS NOT NULL" +
+            "   WHERE fm.userId = :userId AND fm.isFolder = true AND fm.mountFileId IS NOT NULL" +
             ")"
     )
     List<FileBaseDTO> findMountFileBaseDTOByUserId(String userId);

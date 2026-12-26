@@ -17,13 +17,16 @@ import com.jmal.clouddisk.oss.web.WebOssService;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IFileService;
 import com.jmal.clouddisk.service.IUserService;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.service.impl.UserFileService;
 import com.jmal.clouddisk.service.impl.UserLoginHolder;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileNameUtils;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -88,19 +91,19 @@ public class FileController {
             throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
         String userId = userLoginHolder.getUserId();
-        if ((CharSequenceUtil.isBlank(userId) || !userId.equals(file.getUserId()))
-                && fileInterceptor.isNotAllowAccess(file, request)) {
+        if (!ShareAccess.isOwner(userId, file.getUserId()) && fileInterceptor.isNotAllowAccess(file, request)) {
             throw new CommonException(ExceptionType.ACCESS_FORBIDDEN);
         }
         return file;
     }
 
     private void checkReadablePath(String username, String path) {
-        if (CharSequenceUtil.isNotBlank(username) && username.equals(userLoginHolder.getUsername())) {
+        UploadPaths.segment(username);
+        Path relativePath = UploadPaths.directory(FileNameUtils.decodeAndCheckPath(path));
+        if (username.equals(userLoginHolder.getUsername())) {
             return;
         }
-        Path relativePath = Paths.get(FileNameUtils.decodeAndCheckPath(path)).normalize();
-        if (relativePath.getFileName() == null) {
+        if (relativePath.toString().isEmpty()) {
             throw new CommonException(ExceptionType.ACCESS_FORBIDDEN);
         }
         String parent = relativePath.getParent() == null ? File.separator : relativePath.getParent().toString();
@@ -123,15 +126,24 @@ public class FileController {
     @Permission("cloud:file:list")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<FileDocument> getFileById(@RequestParam String id) {
-        return ResultUtil.success(getReadableFile(id));
+        FileDocument file = commonFileService.getById(id);
+        if (file == null) {
+            throw new CommonException(ExceptionType.ACCESS_FORBIDDEN);
+        }
+        return ResultUtil.success(readableMetadata(checkReadableFile(file)));
+    }
+
+    private FileDocument readableMetadata(FileDocument file) {
+        return ShareAccess.isOwner(userLoginHolder.getUserId(), file.getUserId())
+                ? file : ShareAccess.withoutExtractionCode(file);
     }
 
     @Operation(summary = "文件列表")
     @GetMapping("/list")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseResult<Object> list(UploadApiParamDTO upload) {
-        if (CharSequenceUtil.isNotBlank(upload.getFolder())
-                && Paths.get(upload.getCurrentDirectory()).getFileName() != null) {
+        if (CharSequenceUtil.isNotBlank(upload.getFolder()) && !Constants.REGION_DEFAULT.equals(upload.getFolder())
+                && !UploadPaths.directory(upload.getCurrentDirectory()).toString().isEmpty()) {
             FileDocument folder = getReadableFile(upload.getFolder());
             if (!Boolean.TRUE.equals(folder.getIsFolder())) {
                 throw new CommonException(ExceptionType.ACCESS_FORBIDDEN);
@@ -142,6 +154,7 @@ public class FileController {
             upload.setProps(java.util.Map.of("fileUsername", upload.getUsername()));
         } else {
             checkReadablePath(upload.getUsername(), upload.getCurrentDirectory());
+            upload.setFolder(null);
         }
         // 查询使用的 userId 必须与实际目录的 username 一致。
         upload.setUserId(userService.getUserIdByUserName(upload.getUsername()));
@@ -151,6 +164,7 @@ public class FileController {
         if (!upload.getUserId().equals(userLoginHolder.getUserId())) {
             // 分享目录不能通过分类/回收站筛选扩大为整个用户空间的查询。
             upload.setQueryFileType(Constants.PATH_FIELD);
+            upload.setIsTrash(false);
         }
         return fileService.listFiles(upload);
     }
@@ -252,7 +266,7 @@ public class FileController {
             Path prePth = Paths.get(id);
             return ResultUtil.success(webOssService.readToText(ossPath, prePth, content));
         }
-        return ResultUtil.success(fileService.getById(id, content));
+        return ResultUtil.success(fileService.getById(id, content).map(this::readableMetadata));
     }
 
     @Operation(summary = "流式读取simText文件")
@@ -270,7 +284,7 @@ public class FileController {
         } else {
             responseBody = fileService.getStreamById(id);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "根据path读取simText文件")
@@ -302,7 +316,7 @@ public class FileController {
         } else {
             responseBody = fileService.previewTextByPathStream(FileNameUtils.decodeAndCheckPath(path), username);
         }
-        return new ResponseEntity<>(responseBody, HttpStatus.OK);
+        return FileResponsePolicy.textStream(responseBody);
     }
 
     @Operation(summary = "是否允许下载")
@@ -509,7 +523,7 @@ public class FileController {
             String to) throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.checkMoveOrCopy(upload, list, to);
+            return fileService.checkMoveOrCopy(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());
@@ -523,7 +537,7 @@ public class FileController {
             throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.move(upload, list, to);
+            return fileService.move(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());
@@ -537,7 +551,7 @@ public class FileController {
             throws IOException {
         if (froms != null && froms.length > 0) {
             List<String> list = Arrays.asList(froms);
-            return fileService.copy(upload, list, to);
+            return fileService.copy(upload, list, to, request.getHeader(Constants.SHARE_TOKEN));
         } else {
             throw new CommonException(ExceptionType.MISSING_PARAMETERS.getCode(),
                     ExceptionType.MISSING_PARAMETERS.getMsg());

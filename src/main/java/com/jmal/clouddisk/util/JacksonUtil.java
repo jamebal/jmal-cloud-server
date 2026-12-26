@@ -68,8 +68,8 @@ public class JacksonUtil {
      * JSON 输入流转对象
      */
     public static <T> T parseObject(InputStream inputStream, Class<T> clazz) {
-        try {
-            return mapper.readValue(inputStream, clazz);
+        try (var parser = mapper.getFactory().createParser(inputStream)) {
+            return parser.nextToken() == null ? null : mapper.readValue(parser, clazz);
         } catch (Exception e) {
             throw new RuntimeException("JSON反序列化失败", e);
         }

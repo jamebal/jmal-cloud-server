@@ -1,14 +1,19 @@
 package com.jmal.clouddisk.util;
 
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Locale;
 
 public class DetectArchiveType {
 
     public static String detectType(String filePath) throws IOException {
         try (FileInputStream fis = new FileInputStream(filePath)) {
-            byte[] header = new byte[32];
-            int bytesRead = fis.read(header);
+            byte[] header = fis.readNBytes(512);
+            int bytesRead = header.length;
 
             if (bytesRead < 2) return "unknown";
 
@@ -62,8 +67,7 @@ public class DetectArchiveType {
                 return "xz";
             }
 
-            // TAR: 没有魔数，只能靠扩展名/内容
-            if (filePath.endsWith(".tar")) {
+            if (TarArchiveInputStream.matches(header, bytesRead)) {
                 return "tar";
             }
             // Z (.Z)
@@ -97,7 +101,12 @@ public class DetectArchiveType {
                 return "ar";
             }
 
-            return "unknown";
+            // ISO 9660 卷描述符从第 16 个 2048 字节扇区开始。
+            fis.getChannel().position(16L * 2048 + 1);
+            if (Arrays.equals(fis.readNBytes(5), "CD001".getBytes(StandardCharsets.US_ASCII))) {
+                return "iso";
+            }
+            return filePath.toLowerCase(Locale.ROOT).endsWith(".tar") ? "tar" : "unknown";
         }
     }
 

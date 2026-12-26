@@ -11,9 +11,11 @@ public interface ITrashDAO {
 
     void saveAll(List<Trash> trashList);
 
-    FileDocument findAndRemoveById(String trashFileId);
+    List<String> findIdsByUserIdAndIdIn(String userId, List<String> fileIds);
+
+    FileDocument findAndRemoveByUserIdAndId(String userId, String trashFileId);
 
     List<String> findAllIdsAndRemove(String userId);
 
-    List<FileBaseDTO> findAllFileBaseDTOAndRemoveByIdIn(List<String> fileIds);
+    List<FileBaseDTO> findAllFileBaseDTOAndRemoveByUserIdAndIdIn(String userId, List<String> fileIds);
 }
