@@ -209,7 +209,9 @@ public class UploadApiParamDTO implements Reflective {
     /**
      * 操作权限
      */
-    List<OperationPermission> operationPermissionList;
+    @Setter(AccessLevel.NONE)
+    @JsonIgnore
+    private List<OperationPermission> operationPermissionList;
     /**
      * 隐藏挂载的文件
      */
@@ -289,13 +291,21 @@ public class UploadApiParamDTO implements Reflective {
     @JsonIgnore
     private String resolvedUploadDirectory;
 
+    public void clearOperationPermissions() {
+        this.operationPermissionList = null;
+    }
+
+    public void grantOperationPermissions(List<OperationPermission> permissions) {
+        this.operationPermissionList = permissions == null ? null : List.copyOf(permissions);
+    }
+
     public void authorizeShareUpload(String username, String userId, String directory) {
         this.authorizedShareUpload = true;
         this.username = username;
         this.userId = userId;
         useResolvedUploadDirectory(directory);
         this.folder = null;
-        this.operationPermissionList = List.of(OperationPermission.UPLOAD);
+        grantOperationPermissions(List.of(OperationPermission.UPLOAD));
     }
 
     public void useResolvedUploadDirectory(String directory) {

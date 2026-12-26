@@ -1913,13 +1913,13 @@ public class FileServiceImpl implements IFileService {
 
     private void authorizeUpload(UploadApiParamDTO upload) {
         if (!upload.hasAuthorizedShareUpload()) {
+            // Only server-validated mounts or share links may grant permission outside the caller's drive.
+            upload.clearOperationPermissions();
             String userId = userLoginHolder.getUserId();
             String username = userLoginHolder.getUsername();
             if (CharSequenceUtil.isBlank(userId) || CharSequenceUtil.isBlank(username)) {
                 throw new CommonException(ExceptionType.PERMISSION_DENIED);
             }
-            // Only server-validated mounts or share links may grant permission outside the caller's drive.
-            upload.setOperationPermissionList(null);
             if (CharSequenceUtil.isNotBlank(upload.getFolder()) && !Constants.REGION_DEFAULT.equals(upload.getFolder())) {
                 FileDocument folder = commonFileService.getFileDocumentById(upload.getFolder(), true);
                 if (folder == null || !Boolean.TRUE.equals(folder.getIsFolder())) {
@@ -1936,7 +1936,7 @@ public class FileServiceImpl implements IFileService {
                 }
                 if (!userId.equals(folder.getUserId())) {
                     verifyMountedUpload(userId, folder);
-                    upload.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
+                    upload.grantOperationPermissions(List.of(OperationPermission.UPLOAD));
                     userId = folder.getUserId();
                     username = userService.getUserNameById(userId);
                 }

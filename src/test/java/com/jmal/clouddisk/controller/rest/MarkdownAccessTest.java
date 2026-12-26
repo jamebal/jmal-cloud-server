@@ -1,8 +1,10 @@
 package com.jmal.clouddisk.controller.rest;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
 import com.jmal.clouddisk.model.OperationPermission;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
@@ -87,12 +89,23 @@ class MarkdownAccessTest {
         verify(articles).deleteDraft("draft-id", "bob");
     }
 
+    @Test
+    void jacksonIgnoresPutPermissions() throws Exception {
+        UploadApiParamDTO upload = new ObjectMapper().readValue(
+                "{\"operationPermissionList\":[\"PUT\"]}", UploadApiParamDTO.class);
+        assertNull(upload.getOperationPermissionList());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void rejectsForgedOwnerAndClientPermissionsWithoutWriting(boolean forgedPermissions) throws Exception {
+    void rejectsForgedOwnerAndClearsPreviouslyGrantedPermissions(boolean hasGrantedPermission) throws Exception {
         UploadApiParamDTO upload = attack();
-        if (forgedPermissions) upload.setOperationPermissionList(List.of(OperationPermission.PUT));
-        assertThrows(CommonException.class, () -> controller.editTextByPath(upload));
+        if (hasGrantedPermission) {
+            upload.grantOperationPermissions(List.of(OperationPermission.PUT));
+        }
+        CommonException rejection = assertThrows(CommonException.class, () -> controller.editTextByPath(upload));
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(), rejection.getCode());
+        assertNull(upload.getOperationPermissionList());
         assertEquals("PRIVATE ORIGINAL", Files.readString(victim));
         verifyNoInteractions(oss, logs, events);
     }

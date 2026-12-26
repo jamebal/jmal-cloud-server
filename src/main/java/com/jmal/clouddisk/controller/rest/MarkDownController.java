@@ -103,10 +103,9 @@ public class MarkDownController {
     @PostMapping("/markdown/edit1")
     @Permission("cloud:file:update")
     public ResponseResult<Object> editTextByPath(@RequestBody UploadApiParamDTO upload) {
+        upload.clearOperationPermissions();
         ResultUtil.checkParamIsNull(upload.getUsername(), upload.getUserId(), upload.getRelativePath(),
                 upload.getContentText());
-        // 操作权限只能来自已授权的分享，不能信任请求体中的权限列表。
-        upload.setOperationPermissionList(null);
         if (!CharSequenceUtil.isBlank(upload.getMountFileId())) {
             FileDocument fileDocument = commonFileService.getById(upload.getMountFileId());
             if (fileDocument == null || Boolean.TRUE.equals(fileDocument.getIsFolder()) || fileDocument.getMountFileId() != null) {
@@ -123,7 +122,7 @@ public class MarkDownController {
                 throw new CommonException(ExceptionType.PARAMETERS_VALUE);
             }
             upload.setRelativePath(relative.toString());
-            upload.setOperationPermissionList(fileDocument.getOperationPermissionList());
+            upload.grantOperationPermissions(fileDocument.getOperationPermissionList());
         }
         commonFileService.checkPermissionUsername(upload.getUsername(), upload.getOperationPermissionList(), OperationPermission.PUT);
         upload.setUserId(userService.getUserIdByUserName(upload.getUsername()));

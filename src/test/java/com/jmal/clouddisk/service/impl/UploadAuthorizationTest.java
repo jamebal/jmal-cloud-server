@@ -1,5 +1,6 @@
 package com.jmal.clouddisk.service.impl;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.controller.rest.ShareUploadFileController;
 import com.jmal.clouddisk.dao.IFileDAO;
@@ -19,15 +20,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.InvalidPropertyException;
+import org.springframework.beans.MutablePropertyValues;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockMultipartFile;
-import org.springframework.beans.MutablePropertyValues;
 import org.springframework.web.bind.WebDataBinder;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -75,7 +78,54 @@ class UploadAuthorizationTest {
     }
 
     @Test
-    void forgedPermissionAndIdentityCannotMergeOrTriggerAutomaticMerge() throws IOException {
+    void formBindingIgnoresUploadPermissions() {
+        UploadApiParamDTO upload = new UploadApiParamDTO();
+        new WebDataBinder(upload).bind(new MutablePropertyValues(Map.of(
+                "username", "alice", "authorizedShareUpload", "true", "operationPermissionList", "UPLOAD")));
+
+        assertEquals("alice", upload.getUsername());
+        assertFalse(upload.hasAuthorizedShareUpload());
+        assertNull(upload.getOperationPermissionList());
+    }
+
+    @Test
+    void formBindingRejectsIndexedUploadPermissions() {
+        UploadApiParamDTO upload = new UploadApiParamDTO();
+        WebDataBinder binder = new WebDataBinder(upload);
+        MutablePropertyValues values = new MutablePropertyValues(Map.of("operationPermissionList[0]", "UPLOAD"));
+
+        assertThrows(InvalidPropertyException.class, () -> binder.bind(values));
+        assertNull(upload.getOperationPermissionList());
+    }
+
+    @Test
+    void jacksonIgnoresUploadPermissionsWhenReadingAndWriting() throws IOException {
+        ObjectMapper mapper = new ObjectMapper();
+        UploadApiParamDTO upload = mapper.readValue("{\"operationPermissionList\":[\"UPLOAD\"]}", UploadApiParamDTO.class);
+        assertNull(upload.getOperationPermissionList());
+
+        upload.grantOperationPermissions(List.of(OperationPermission.UPLOAD));
+        upload.setPageIndex(1);
+        upload.setPageSize(10);
+        assertFalse(mapper.valueToTree(upload).has("operationPermissionList"));
+    }
+
+    @Test
+    void grantedPermissionsAreCopiedAndCanBeClearedWithNull() {
+        UploadApiParamDTO upload = new UploadApiParamDTO();
+        List<OperationPermission> permissions = new ArrayList<>(List.of(OperationPermission.UPLOAD));
+        upload.grantOperationPermissions(permissions);
+        permissions.clear();
+
+        assertEquals(List.of(OperationPermission.UPLOAD), upload.getOperationPermissionList());
+        assertThrows(UnsupportedOperationException.class,
+                () -> upload.getOperationPermissionList().add(OperationPermission.PUT));
+        upload.grantOperationPermissions(null);
+        assertNull(upload.getOperationPermissionList());
+    }
+
+    @Test
+    void nonShareUploadClearsPreviouslyGrantedPermissionAndRejectsForeignOwner() throws IOException {
         when(login.getUserId()).thenReturn("bob-id");
         when(login.getUsername()).thenReturn("bob");
         UploadApiParamDTO foreign = requestUpload("abc");
@@ -84,12 +134,12 @@ class UploadAuthorizationTest {
         foreign.setChunkNumber(2);
         multipart.uploadChunkFile(foreign, new UploadResponse(), part("def"));
         clearInvocations(multipart);
-        foreign.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
-        new WebDataBinder(foreign).bind(new MutablePropertyValues(Map.of("authorizedShareUpload", "true")));
-        assertFalse(foreign.hasAuthorizedShareUpload());
-        assertDenied(() -> service.merge(foreign));
-        assertDenied(() -> service.checkChunkUploaded(foreign));
-        assertDenied(() -> service.upload(foreign));
+        for (Executable operation : List.<Executable>of(
+                () -> service.merge(foreign), () -> service.checkChunkUploaded(foreign), () -> service.upload(foreign))) {
+            foreign.grantOperationPermissions(List.of(OperationPermission.UPLOAD));
+            assertDenied(operation);
+            assertNull(foreign.getOperationPermissionList());
+        }
         assertFalse(Files.exists(root.resolve("alice/dest/example.txt")));
         verifyNoInteractions(multipart);
     }
@@ -170,7 +220,7 @@ class UploadAuthorizationTest {
         folder.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
         when(common.getFileDocumentById("shared-root", true)).thenReturn(folder);
         UploadApiParamDTO upload = requestUpload("abc");
-        upload.setOperationPermissionList(List.of(OperationPermission.UPLOAD));
+        upload.grantOperationPermissions(List.of(OperationPermission.UPLOAD));
         assertDenied(() -> controller.uploadPost(request, upload));
         assertDenied(() -> controller.checkUpload(request, upload));
         assertDenied(() -> controller.merge(request, upload));
