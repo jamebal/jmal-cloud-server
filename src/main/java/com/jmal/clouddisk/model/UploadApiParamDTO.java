@@ -1,13 +1,17 @@
 package com.jmal.clouddisk.model;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.jmal.clouddisk.config.Reflective;
 import com.jmal.clouddisk.dao.util.PageableUtil;
 import com.jmal.clouddisk.model.query.QueryBaseDTO;
 import com.jmal.clouddisk.model.query.SearchDTO;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.util.FileNameUtils;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -205,7 +209,9 @@ public class UploadApiParamDTO implements Reflective {
     /**
      * 操作权限
      */
-    List<OperationPermission> operationPermissionList;
+    @Setter(AccessLevel.NONE)
+    @JsonIgnore
+    private List<OperationPermission> operationPermissionList;
     /**
      * 隐藏挂载的文件
      */
@@ -275,19 +281,56 @@ public class UploadApiParamDTO implements Reflective {
     @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime uploadDate;
 
+    // Only the share controller can establish a validated target; it is not a bindable bean property.
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @JsonIgnore
+    private boolean authorizedShareUpload;
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @JsonIgnore
+    private String resolvedUploadDirectory;
+
+    public void clearOperationPermissions() {
+        this.operationPermissionList = null;
+    }
+
+    public void grantOperationPermissions(List<OperationPermission> permissions) {
+        this.operationPermissionList = permissions == null ? null : List.copyOf(permissions);
+    }
+
+    public void authorizeShareUpload(String username, String userId, String directory) {
+        this.authorizedShareUpload = true;
+        this.username = username;
+        this.userId = userId;
+        useResolvedUploadDirectory(directory);
+        this.folder = null;
+        grantOperationPermissions(List.of(OperationPermission.UPLOAD));
+    }
+
+    public void useResolvedUploadDirectory(String directory) {
+        this.resolvedUploadDirectory = directory;
+    }
+
+    public boolean hasAuthorizedShareUpload() {
+        return authorizedShareUpload;
+    }
+
     public String getFilename() {
         return FileNameUtils.decodeAndCheckPath(filename);
     }
 
     public String getRelativePath() {
-        if (File.separator.equals("\\")) {
-            // Windows 系统
-            relativePath = relativePath.replace("/", "\\");
+        if (relativePath != null && File.separator.equals("\\")) {
+            return FileNameUtils.decodeAndCheckPath(relativePath.replace("/", "\\"));
         }
         return FileNameUtils.decodeAndCheckPath(relativePath);
     }
 
     public String getCurrentDirectory() {
+        if (resolvedUploadDirectory != null) {
+            return resolvedUploadDirectory;
+        }
         if (currentDirectory == null || "undefined".equals(currentDirectory)) {
             return File.separator;
         }

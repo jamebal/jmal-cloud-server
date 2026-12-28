@@ -74,6 +74,11 @@ public class AwsS3Object extends AbstractOssObject {
     }
 
     @Override
+    public String getContentType() {
+        return responseInputStream != null ? responseInputStream.response().contentType() : headResponse.contentType();
+    }
+
+    @Override
     public long getContentLength() {
         return this.headResponse.contentLength();
     }

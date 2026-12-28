@@ -16,7 +16,7 @@ public class RemoveByIdHandler implements IDataOperationHandler<SearchHistoryOpe
 
     @Override
     public Void handle(SearchHistoryOperation.RemoveById op) {
-        repo.deleteById(op.id());
+        repo.deleteByIdAndUserId(op.id(), op.userId());
         return null;
     }
 }

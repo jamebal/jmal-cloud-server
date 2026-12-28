@@ -66,19 +66,11 @@ public interface IUserService {
      */
     ResponseResult<List<ConsumerDTO>> userList(QueryUserDTO queryDTO);
 
-    /***
-     * 修改用户密码
-     * @param consumer ConsumerDO
-     * @return ResponseResult
-     */
-    ResponseResult<Object> updatePass(ConsumerDO consumer);
+    /** Changes the authenticated user's password with proof of the old password, or another user's as an administrator. */
+    ResponseResult<Object> updatePass(String userId, String password, String oldPassword);
 
-    /***
-     * 重置密码
-     * @param consumer ConsumerDO
-     * @return ResponseResult
-     */
-    ResponseResult<Object> resetPass(ConsumerDO consumer);
+    /** Resets another user's password as an administrator, using an explicitly supplied new password. */
+    ResponseResult<Object> resetPass(String userId, String password);
 
     /***
      * 获取用户userId
@@ -143,6 +135,8 @@ public interface IUserService {
     boolean isMfaEnabled(String username);
 
     void enableMfa(String userId, String secret);
+
+    boolean enableMfaIfDisabled(String userId, String rawSecret);
 
     void disableMfa(String userId);
 

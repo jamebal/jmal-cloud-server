@@ -1,12 +1,11 @@
 package com.jmal.clouddisk.webdav;
 
 import cn.hutool.core.util.StrUtil;
-import com.jmal.clouddisk.config.FileProperties;
-import com.jmal.clouddisk.config.WebFilter;
 import com.jmal.clouddisk.service.impl.RoleService;
 import com.jmal.clouddisk.service.impl.UserServiceImpl;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.PasswordHash;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.apache.catalina.Context;
 import org.apache.catalina.connector.Request;
@@ -17,8 +16,7 @@ import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.io.IOException;
 import java.security.Principal;
 import java.util.*;
 
@@ -29,8 +27,6 @@ public class MyRealm extends RealmBase {
     private final ObjectProvider<UserServiceImpl> userServiceObjectProvider;
 
     private final ObjectProvider<RoleService> roleServiceObjectProvider;
-
-    private final FileProperties fileProperties;
 
     /**
      * 删除资源 Options、Head、Trace、Get、PropFind、PropFind、Mkcol、Put、Post、Copy、Move、Delete。
@@ -72,28 +68,20 @@ public class MyRealm extends RealmBase {
     }
 
     @Override
-    public boolean hasResourcePermission(Request request, Response response, SecurityConstraint[] constraints, Context context) {
-        String username = MyRealm.getUsernameByUri(fileProperties.getWebDavPrefixPath(), request.getRequestURI());
-        List<WebdavMethod> methods = allowMethods(username);
-        WebdavMethod method = WebdavMethod.getMethod(request.getMethod());
-        return methods.contains(method);
-    }
+    public boolean hasResourcePermission(Request request, Response response, SecurityConstraint[] constraints, Context context)
+            throws IOException {
+        if (!WebdavPath.isDirectRequest(request) || !WebdavPath.isCanonicalSource(request)) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
+            return false;
+        }
 
-    /***
-     * 根据webdav uri 获取用户名
-     * @param uri uri
-     * @return username
-     */
-    public static String getUsernameByUri(String webDavPrefixPath, String uri) {
-        if (uri.startsWith(WebFilter.API)) {
-            uri = WebFilter.COMPILE.matcher(uri).replaceFirst("");
+        Principal principal = request.getUserPrincipal();
+        if (!WebdavPath.isOwner(request.getPathInfo(), principal) ||
+                allowMethods(principal.getName()).stream().noneMatch(method -> method.code.equals(request.getMethod()))) {
+            response.sendError(HttpServletResponse.SC_FORBIDDEN);
+            return false;
         }
-        uri = uri.replaceFirst(webDavPrefixPath, "");
-        Path path = Paths.get(uri);
-        if (path.getNameCount() < 1) {
-            return null;
-        }
-        return path.getName(0).toString();
+        return true;
     }
 
     /***

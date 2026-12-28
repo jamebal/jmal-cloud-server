@@ -2,6 +2,7 @@ package com.jmal.clouddisk.dao.impl.jpa;
 
 import com.jmal.clouddisk.config.jpa.RelationalDataSourceCondition;
 import com.jmal.clouddisk.dao.IShareDAO;
+import com.jmal.clouddisk.dao.util.MyQuery;
 import com.jmal.clouddisk.dao.impl.jpa.repository.ShareRepository;
 import com.jmal.clouddisk.dao.impl.jpa.write.IWriteService;
 import com.jmal.clouddisk.dao.impl.jpa.write.share.ShareOperation;
@@ -116,7 +117,7 @@ public class ShareDAOJpaImpl implements IShareDAO, IWriteCommon<ShareDO> {
 
     @Override
     public List<ShareDO> findAllAndRemoveByFileIdPrefix(String pathName) {
-        String pathPrefixForLike = pathName + "%";
+        String pathPrefixForLike = MyQuery.escapeLikeSpecialChars(pathName) + (pathName.endsWith("/") ? "%" : "");
         List<ShareDO> sharesToDelete = shareRepository.findByFileIdStartingWith(pathPrefixForLike);
         if (sharesToDelete.isEmpty()) {
             return List.of();

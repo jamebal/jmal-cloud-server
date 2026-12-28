@@ -1,7 +1,10 @@
 package com.jmal.clouddisk.controller.rest;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jmal.clouddisk.config.FileProperties;
+import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.interceptor.FileInterceptor;
 import com.jmal.clouddisk.model.OperationPermission;
 import com.jmal.clouddisk.model.UploadApiParamDTO;
@@ -19,6 +22,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -27,6 +31,8 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class MarkdownAccessTest {
     @TempDir Path root;
@@ -36,6 +42,7 @@ class MarkdownAccessTest {
     private final FileInterceptor access = mock(FileInterceptor.class);
     private final WebOssService oss = mock(WebOssService.class);
     private final LogService logs = mock(LogService.class);
+    private final IArticleDAO articles = mock(IArticleDAO.class);
     private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
     private MarkdownServiceImpl markdown;
     private MarkDownController controller;
@@ -52,7 +59,7 @@ class MarkdownAccessTest {
         FileProperties properties = new FileProperties();
         properties.setRootDir(root.toString());
         markdown = new MarkdownServiceImpl(users, properties, null, null, null, common, null,
-                events, null, logs, login, null, null);
+                events, null, logs, login, articles, null, null);
         controller = new MarkDownController(markdown, oss, common, users, access, login, new MockHttpServletRequest());
         victim = root.resolve("alice/payroll.txt");
         Files.createDirectories(victim.getParent());
@@ -68,12 +75,37 @@ class MarkdownAccessTest {
         return upload;
     }
 
+    @Test
+    void deleteDraftAcceptsARequestWithoutAUsername() throws Exception {
+        FileDocument document = new FileDocument();
+        document.setUserId("bob-id");
+        document.setName("draft.md");
+        document.setPath("/");
+        when(articles.findByFileId(eq("draft-id"), any(String[].class))).thenReturn(document);
+
+        MockMvcBuilders.standaloneSetup(controller).build()
+                .perform(delete("/markdown/deleteDraft").param("fileId", "draft-id"))
+                .andExpect(status().isOk());
+        verify(articles).deleteDraft("draft-id", "bob");
+    }
+
+    @Test
+    void jacksonIgnoresPutPermissions() throws Exception {
+        UploadApiParamDTO upload = new ObjectMapper().readValue(
+                "{\"operationPermissionList\":[\"PUT\"]}", UploadApiParamDTO.class);
+        assertNull(upload.getOperationPermissionList());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void rejectsForgedOwnerAndClientPermissionsWithoutWriting(boolean forgedPermissions) throws Exception {
+    void rejectsForgedOwnerAndClearsPreviouslyGrantedPermissions(boolean hasGrantedPermission) throws Exception {
         UploadApiParamDTO upload = attack();
-        if (forgedPermissions) upload.setOperationPermissionList(List.of(OperationPermission.PUT));
-        assertThrows(CommonException.class, () -> controller.editTextByPath(upload));
+        if (hasGrantedPermission) {
+            upload.grantOperationPermissions(List.of(OperationPermission.PUT));
+        }
+        CommonException rejection = assertThrows(CommonException.class, () -> controller.editTextByPath(upload));
+        assertEquals(ExceptionType.PERMISSION_DENIED.getCode(), rejection.getCode());
+        assertNull(upload.getOperationPermissionList());
         assertEquals("PRIVATE ORIGINAL", Files.readString(victim));
         verifyNoInteractions(oss, logs, events);
     }

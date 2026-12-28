@@ -54,9 +54,9 @@ public class SearchHistoryDAOImpl implements ISearchHistoryDAO {
     }
 
     @Override
-    public void removeById(String id) {
+    public void removeByIdAndUserId(String id, String userId) {
         Query query = new Query();
-        query.addCriteria(Criteria.where("_id").is(id));
+        query.addCriteria(Criteria.where("_id").is(id).and(IUserService.USER_ID).is(userId));
         mongoTemplate.remove(query, SearchOptionHistoryDO.class);
     }
 

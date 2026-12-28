@@ -15,7 +15,7 @@ public interface ISearchHistoryDAO {
 
     List<SearchOptionHistoryDO> findRecentByUserIdAndKeyword(String userId, String keyword, Pageable pageable);
 
-    void removeById(String id);
+    void removeByIdAndUserId(String id, String userId);
 
     void removeAllByUserId(String userId);
 }

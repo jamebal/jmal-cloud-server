@@ -1,17 +1,13 @@
 package com.jmal.clouddisk.webdav;
 
-import cn.hutool.core.util.StrUtil;
-import com.jmal.clouddisk.config.FileProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.catalina.authenticator.AuthenticatorBase;
 import org.apache.catalina.connector.Request;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.buf.MessageBytes;
-import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.charset.Charset;
@@ -19,16 +15,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.util.Base64;
 
-@Component
 @Slf4j
-@RequiredArgsConstructor
 public class BasicAuthenticator extends AuthenticatorBase {
 
     private Charset charset = StandardCharsets.ISO_8859_1;
     private String charsetString = null;
-
-    private final FileProperties fileProperties;
-
 
     public String getCharset() {
         return charsetString;
@@ -56,8 +47,18 @@ public class BasicAuthenticator extends AuthenticatorBase {
     @Override
     protected boolean doAuthenticate(Request request, HttpServletResponse response) throws IOException {
 
+        if (!WebdavPath.isDirectRequest(request) || !WebdavPath.isCanonicalSource(request)) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
+            return false;
+        }
+
+        String path = request.getPathInfo();
         if (checkForCachedAuthentication(request, response, true)) {
-            return true;
+            if (WebdavPath.isOwner(path, request.getUserPrincipal())) {
+                return true;
+            }
+            response.sendError(HttpServletResponse.SC_FORBIDDEN);
+            return false;
         }
 
         // Validate any credentials already included with this request
@@ -70,11 +71,14 @@ public class BasicAuthenticator extends AuthenticatorBase {
             try {
                 credentials = new BasicCredentials(authorizationBC, charset, getTrimCredentials());
                 String username = credentials.getUsername();
-                String usernameByUri = MyRealm.getUsernameByUri(fileProperties.getWebDavPrefixPath(), request.getRequestURI());
-                if (StrUtil.isNotBlank(usernameByUri) && usernameByUri.equals(username)) {
+                if (WebdavPath.owner(path).equals(username)) {
                     String password = credentials.getPassword();
                     Principal principal = context.getRealm().authenticate(username, password);
                     if (principal != null) {
+                        if (!WebdavPath.isOwner(path, principal)) {
+                            response.sendError(HttpServletResponse.SC_FORBIDDEN);
+                            return false;
+                        }
                         register(request, response, principal, HttpServletRequest.BASIC_AUTH, username, password);
                         return true;
                     }
@@ -82,14 +86,6 @@ public class BasicAuthenticator extends AuthenticatorBase {
             } catch (IllegalArgumentException iae) {
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("basicAuthenticator.invalidAuthorization", iae.getMessage()));
-                }
-            }
-        } else {
-            if (WebdavMethod.GET.getCode().equals(request.getMethod())) {
-                String userAgent = request.getHeader("User-Agent");
-                if (userAgent != null && userAgent.contains("Mozilla")) {
-                    notAllowBrowser(response);
-                    return false;
                 }
             }
         }
@@ -108,20 +104,6 @@ public class BasicAuthenticator extends AuthenticatorBase {
         return false;
 
     }
-
-    /**
-     * 不允许浏览器访问webDAV
-     */
-    private void notAllowBrowser(HttpServletResponse resp) throws IOException {
-        resp.setHeader("Content-type", "text/html;charset=UTF-8");
-        resp.getWriter().print("<p>这是 WebDAV 接口。请使用 WebDAV 客户端访问。</p></br>");
-        resp.getWriter().println("Windows : 文件资源管理器 或者 <a href='https://www.raidrive.com/'>RaiDrive</a></br>");
-        resp.getWriter().println("Mac OS : Finder 或者 <a href='https://cyberduck.io/webdav/'>Cyberduck</a></br>");
-        resp.getWriter().println("Android : <a href='https://play.google.com/store/apps/details?id=com.rs.explorer.filemanager'>RS 文件浏览器</a></br>");
-        resp.getWriter().println("iOS : <a href='https://apps.apple.com/cn/app/documents-by-readdle/id364901807'>Documents</a></br>");
-        resp.getWriter().close();
-    }
-
 
     @Override
     protected String getAuthMethod() {

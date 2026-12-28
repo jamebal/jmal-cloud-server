@@ -7,6 +7,8 @@ import cn.hutool.core.util.NumberUtil;
 import cn.hutool.core.util.StrUtil;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IFileDAO;
+import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.file.dto.FileBaseDTO;
 import com.jmal.clouddisk.ocr.OcrService;
 import com.jmal.clouddisk.service.Constants;
@@ -20,6 +22,7 @@ import com.jmal.clouddisk.service.impl.RoleService;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import com.jmal.clouddisk.util.ThrottleExecutor;
+import com.jmal.clouddisk.util.UploadPaths;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import jakarta.annotation.PreDestroy;
@@ -39,6 +42,7 @@ import java.math.RoundingMode;
 import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
@@ -173,6 +177,10 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
     }
 
     public void doSync(String username, String path, boolean isDelIndex) {
+        doSync(username, path, isDelIndex, false);
+    }
+
+    void doSync(String username, String path, boolean isDelIndex, boolean userScoped) {
         if (isSyncFile() || isIndexing()) {
             return;
         }
@@ -187,15 +195,17 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
             }
             try {
                 Path canPath;
-                if (StrUtil.isBlank(path)) {
+                if (userScoped) {
+                    canPath = resolveUserSyncPath(finalUsername, path);
+                } else if (StrUtil.isBlank(path)) {
                     canPath = Paths.get(fileProperties.getRootDir());
                 } else {
                     canPath = Paths.get(path);
                 }
-                if (!Files.exists(canPath)) {
+                if (userScoped ? !Files.exists(canPath, LinkOption.NOFOLLOW_LINKS) : !Files.exists(canPath)) {
                     return;
                 }
-                rebuildingIndex(finalUsername, canPath, isDelIndex);
+                rebuildingIndex(finalUsername, canPath, isDelIndex, userScoped);
             } finally {
                 SYNC_FILE_LOCK.unlock();
                 setPercentMap(100d, 100d);
@@ -214,7 +224,7 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
      * @param path      要扫描的路径
      * @param isDelIndex 是否删除索引
      */
-    private void rebuildingIndex(String recipient, Path path, boolean isDelIndex) {
+    private void rebuildingIndex(String recipient, Path path, boolean isDelIndex, boolean userScoped) {
         TimeInterval timeInterval = new TimeInterval();
         try {
             getRecipient(recipient);
@@ -222,21 +232,21 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
             if (DELAY_DELETE_TAG_TIMER != null) {
                 DELAY_DELETE_TAG_TIMER.cancel();
             }
-            Set<FileVisitOption> fileVisitOptions = EnumSet.noneOf(FileVisitOption.class);
-            fileVisitOptions.add(FileVisitOption.FOLLOW_LINKS);
+            Set<FileVisitOption> fileVisitOptions = userScoped
+                    ? EnumSet.noneOf(FileVisitOption.class) : EnumSet.of(FileVisitOption.FOLLOW_LINKS);
             // 先移除删除标记, 以免因为扫描路径的不同导致删除标记未移除
             removeDeletedFlag(null);
             // 添加删除标记, 扫描完后如果标记还在则删除
-            addDeleteFlagOfDoc(path, isDelIndex);
+            addDeleteFlagOfDoc(path, isDelIndex, userScoped ? recipient : null);
             // 重置索引状态
             resetIndexStatus();
-            FileCountVisitor fileCountVisitor = new FileCountVisitor();
+            FileCountVisitor fileCountVisitor = new FileCountVisitor(userScoped);
             Files.walkFileTree(path, fileVisitOptions, Integer.MAX_VALUE, fileCountVisitor);
             totalCount = fileCountVisitor.getCount();
             log.info("path: {}, 开始扫描, 文件数: {}", path, totalCount);
             timeInterval.start();
             if (syncFileVisitor == null) {
-                syncFileVisitor = new SyncFileVisitor(totalCount);
+                syncFileVisitor = new SyncFileVisitor(totalCount, userScoped);
             }
             Files.walkFileTree(path, fileVisitOptions, Integer.MAX_VALUE, syncFileVisitor);
             // 等待线程池里所有任务完成
@@ -364,11 +374,34 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
      * @param isDelIndex 是否删除索引
      */
     public ResponseResult<Object> sync(String username, String path, boolean isDelIndex) {
-        if (StrUtil.isNotBlank(path)) {
-            path = Paths.get(fileProperties.getRootDir(), username, path).toString();
+        if (isDelIndex) {
+            if (StrUtil.isNotBlank(path)) {
+                path = Paths.get(fileProperties.getRootDir(), username, path).toString();
+            }
+            doSync(username, path, true);
+        } else {
+            resolveUserSyncPath(username, path);
+            doSync(username, path, false, true);
         }
-        doSync(username, path, isDelIndex);
         return ResultUtil.success();
+    }
+
+    Path resolveUserSyncPath(String username, String path) {
+        Path relative = UploadPaths.userPath(username, UploadPaths.directory(StrUtil.blankToDefault(path, "/")));
+        Path configuredRoot = Path.of(fileProperties.getRootDir());
+        try {
+            Path root = configuredRoot.toRealPath();
+            Path parent = relative.getParent();
+            if (parent != null) {
+                UploadPaths.local(root, parent, true);
+            }
+            boolean directory = parent == null || Files.isDirectory(root.resolve(relative), LinkOption.NOFOLLOW_LINKS);
+            UploadPaths.local(root, relative, directory);
+            // 索引路径和数据库标记使用配置中的存储根目录。
+            return configuredRoot.resolve(relative);
+        } catch (IOException e) {
+            throw new CommonException(ExceptionType.PARAMETERS_VALUE.getCode(), "同步路径无效");
+        }
     }
 
     /**
@@ -436,10 +469,12 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
         public final double totalCount;
 
         private final AtomicInteger processCount;
+        private final boolean userScoped;
 
-        public SyncFileVisitor(double totalCount) {
+        public SyncFileVisitor(double totalCount, boolean userScoped) {
             this.totalCount = totalCount;
             this.processCount = new AtomicInteger(0);
+            this.userScoped = userScoped;
         }
 
         public double getPercent() {
@@ -471,6 +506,9 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
         @NotNull
         @Override
         public FileVisitResult visitFile(Path file, @NotNull BasicFileAttributes attrs) throws IOException {
+            if (userScoped && attrs.isSymbolicLink()) {
+                return FileVisitResult.CONTINUE;
+            }
             // 判断文件名是否在monitorIgnoreFilePrefix中
             String filename = file.getFileName().toString();
             if (fileProperties.getMonitorIgnoreFilePrefix().stream().anyMatch(filename::startsWith)) {
@@ -524,8 +562,10 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
         log.debug("索引进度: {}, isSyncFile: {}, INDEXED_TASK_SIZE, {}, NOT_INDEX_TASK_SIZE: {}", PERCENT_MAP, isSyncFile(), INDEXED_TASK_SIZE.get(), NOT_INDEX_TASK_SIZE.get());
     }
 
+    @RequiredArgsConstructor
     private class FileCountVisitor extends SimpleFileVisitor<Path> {
         private final AtomicLong count = new AtomicLong(0);
+        private final boolean userScoped;
 
         public long getCount() {
             return count.get();
@@ -548,7 +588,9 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
         @NotNull
         @Override
         public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) throws IOException {
-            count.addAndGet(1);
+            if (!userScoped || !attrs.isSymbolicLink()) {
+                count.incrementAndGet();
+            }
             return super.visitFile(file, attrs);
         }
     }
@@ -592,23 +634,27 @@ public class RebuildIndexTaskService implements ApplicationListener<RebuildIndex
     /**
      * 添加删除标记
      */
-    private void addDeleteFlagOfDoc(Path filepath, boolean isDelIndex) {
+    private void addDeleteFlagOfDoc(Path filepath, boolean isDelIndex, String scopedUsername) {
         if (filepath == null) {
             return;
         }
-        if (Files.notExists(filepath)) {
+        if (scopedUsername != null) {
+            if (Files.notExists(filepath, LinkOption.NOFOLLOW_LINKS) || !Files.isDirectory(filepath, LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+        } else if (Files.notExists(filepath) || filepath.toFile().isFile()) {
             return;
         }
-        if (filepath.toFile().isFile()) {
-            return;
-        }
-        String username = pathService.getUsernameByAbsolutePath(filepath);
+        String username = scopedUsername == null ? pathService.getUsernameByAbsolutePath(filepath) : scopedUsername;
         String userId = null;
         String path = null;
         if (StrUtil.isNotBlank(username)) {
             userId = commonUserService.getUserIdByUserName(username);
+            if (scopedUsername != null && StrUtil.isBlank(userId)) {
+                return;
+            }
             Path relativePath = Paths.get(fileProperties.getRootDir(), username).relativize(filepath);
-            if (relativePath.getNameCount() > 0) {
+            if (!relativePath.toString().isEmpty()) {
                 path = "/" + relativePath + "/";
             } else {
                 path = "/";

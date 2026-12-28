@@ -8,6 +8,7 @@ import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.service.impl.CommonFileService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -15,6 +16,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.servlet.HandlerMapping;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -28,13 +32,14 @@ class FileAccessTest {
     private final ShareFileInterceptor shares = mock(ShareFileInterceptor.class);
     private final WebOssService oss = mock(WebOssService.class);
     private final PreFileInterceptor pre = new PreFileInterceptor(common, users);
+    @TempDir Path storage;
     private FileInterceptor interceptor;
     private FileDocument document;
 
     @BeforeEach
     void setUp() {
         FileProperties properties = new FileProperties();
-        properties.setRootDir(System.getProperty("java.io.tmpdir"));
+        properties.setRootDir(storage.toString());
         interceptor = new FileInterceptor(properties, files, common, auth, shares, oss);
         document = new FileDocument();
         document.setId("file-id");
@@ -129,6 +134,7 @@ class FileAccessTest {
         document.setIsFolder(folder);
         document.setIsShare(true);
         FileDocument target = new FileDocument();
+        target.setId(sharedPath.equals(targetPath) && sharedName.equals(targetName) ? "file-id" : "target-file");
         target.setUserId(targetOwner);
         target.setPath(targetPath);
         target.setName(targetName);
@@ -161,6 +167,22 @@ class FileAccessTest {
         verifyNoInteractions(files, oss);
     }
 
+    @Test
+    void authorizedPublicForwardCannotBeUsedForAnotherFile() throws Exception {
+        FileDocument target = new FileDocument();
+        target.setId("unrelated");
+        target.setUserId("bob-id");
+        target.setPath("/photos/");
+        target.setName("different.jpg");
+        when(files.getFileDocumentByPathAndName("/photos/", "different.jpg", "bob", true)).thenReturn(target);
+        MockHttpServletRequest request = request("/api/file/bob/photos/different.jpg");
+        request.setAttribute(ShareFileInterceptor.AUTHORIZED_SHARE_FILE, document);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertFalse(interceptor.preHandle(request, response, new Object()));
+        assertEquals(403, response.getStatus());
+        verifyNoInteractions(auth, oss, shares);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "/api/file/alice/x/../../bob/secret.jpg",
@@ -180,6 +202,34 @@ class FileAccessTest {
         }
         verifyNoInteractions(auth, shares, oss);
         verify(files, never()).getFileDocumentByPathAndName(anyString(), anyString(), anyString(), anyBoolean());
+    }
+
+    @Test
+    void ownerReadsRegularFilesAndCannotFollowFileOrDirectoryLinks() throws Exception {
+        Path owner = Files.createDirectory(storage.resolve("bob"));
+        Path other = Files.createDirectory(storage.resolve("alice"));
+        Path secret = Files.writeString(other.resolve("private.txt"), "private");
+        Path regular = Files.writeString(owner.resolve("normal+name.txt"), "normal");
+        Files.writeString(owner.resolve("normal name.txt"), "different file");
+        Files.createSymbolicLink(owner.resolve("link.txt"), secret);
+        Files.createSymbolicLink(owner.resolve("linked-directory"), other);
+        Files.createSymbolicLink(owner.resolve("dangling.txt"), other.resolve("missing"));
+        when(auth.getUserNameByHeader(any(), any())).thenReturn("bob");
+
+        MockHttpServletRequest ordinary = request("/api/file/bob/normal+name.txt");
+        assertTrue(interceptor.preHandle(ordinary, new MockHttpServletResponse(), new Object()));
+        assertEquals(regular.toRealPath(), ordinary.getAttribute(FileInterceptor.LOCAL_FILE));
+
+        for (String path : new String[]{"link.txt", "linked-directory/private.txt", "dangling.txt"}) {
+            for (String operation : new String[]{"download", "preview", "crop", "thumbnail", "webp"}) {
+                MockHttpServletRequest linked = request("/api/file/bob/" + path);
+                linked.setParameter("o", operation);
+                MockHttpServletResponse response = new MockHttpServletResponse();
+                assertFalse(interceptor.preHandle(linked, response, new Object()));
+                assertEquals(404, response.getStatus());
+                assertEquals(0, response.getContentAsByteArray().length);
+            }
+        }
     }
 
     @Test

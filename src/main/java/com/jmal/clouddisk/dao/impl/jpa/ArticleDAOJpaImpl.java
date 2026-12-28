@@ -1,6 +1,5 @@
 package com.jmal.clouddisk.dao.impl.jpa;
 
-import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.BooleanUtil;
 import com.jmal.clouddisk.config.FileProperties;
@@ -9,10 +8,10 @@ import com.jmal.clouddisk.config.jpa.RelationalDataSourceCondition;
 import com.jmal.clouddisk.dao.DataSourceType;
 import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.dao.impl.jpa.repository.ArticleRepository;
-import com.jmal.clouddisk.dao.impl.jpa.repository.FileMetadataRepository;
 import com.jmal.clouddisk.dao.impl.jpa.write.IWriteService;
 import com.jmal.clouddisk.dao.impl.jpa.write.article.ArticleOperation;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.lucene.LuceneQueryService;
 import com.jmal.clouddisk.model.ArchivesVO;
 import com.jmal.clouddisk.model.ArticleDTO;
@@ -24,6 +23,7 @@ import com.jmal.clouddisk.model.file.FileMetadataDO;
 import com.jmal.clouddisk.service.Constants;
 import com.jmal.clouddisk.service.IUserService;
 import com.jmal.clouddisk.util.JacksonUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Conditional;
@@ -34,9 +34,12 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,8 +58,6 @@ public class ArticleDAOJpaImpl implements IArticleDAO {
     private final ArticleRepository articleRepository;
 
     private final FilePersistenceService filePersistenceService;
-
-    private final FileMetadataRepository fileMetadataRepository;
 
     private final FileProperties fileProperties;
 
@@ -357,27 +358,43 @@ public class ArticleDAOJpaImpl implements IArticleDAO {
         if (articleDO == null || !BooleanUtil.isTrue(articleDO.getHasDraft())) {
             return;
         }
-        FileMetadataDO fileMetadataDO = fileMetadataRepository.findByPublicId(fileId).orElse(null);
+        FileMetadataDO fileMetadataDO = articleDO.getFileMetadata();
         if (fileMetadataDO == null) {
             return;
         }
-        filePersistenceService.readContent(articleDO.getId(), Constants.CONTENT_DRAFT).ifPresent(inputStream -> {
-            try (inputStream) {
-                FileDocument draft = JacksonUtil.parseObject(inputStream, FileDocument.class);
-                File draftFile = Paths.get(fileProperties.getRootDir(), username, draft.getPath(), draft.getName()).toFile();
-                FileUtil.del(draftFile);
-            } catch (Exception e) {
-                log.error("删除草稿文件失败, fileId: {}", fileId, e);
+        try {
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            Path file = UploadPaths.local(root, UploadPaths.userPath(username, UploadPaths.directory(fileMetadataDO.getPath()))
+                    .resolve(UploadPaths.segment(fileMetadataDO.getName())), false);
+            Path draftFile = null;
+            try (var input = filePersistenceService.readContent(articleDO.getId(), Constants.CONTENT_DRAFT).orElse(null)) {
+                if (input != null) {
+                    FileDocument draft = JacksonUtil.parseObject(input, FileDocument.class);
+                    if (draft != null) {
+                        draftFile = UploadPaths.local(root, UploadPaths.userPath(username, UploadPaths.directory(draft.getPath()))
+                                .resolve(UploadPaths.segment(draft.getName())), false);
+                    }
+                }
             }
-        });
-        File file = Paths.get(fileProperties.getRootDir(), username, fileMetadataDO.getPath(), fileMetadataDO.getName()).toFile();
-        filePersistenceService.readContent(articleDO.getId(), Constants.CONTENT_TEXT).ifPresent(inputStream -> {
-            try (inputStream) {
-                FileUtil.writeFromStream(inputStream, file);
-            } catch (Exception e) {
-                log.error("删除草稿后恢复 contentText 失败, fileId: {}", fileId, e);
+            try (var input = filePersistenceService.readContent(articleDO.getId(), Constants.CONTENT_TEXT).orElse(null)) {
+                if (input != null) {
+                    Files.createDirectories(file.getParent());
+                    try (var output = Files.newOutputStream(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                            StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)) {
+                        input.transferTo(output);
+                    }
+                }
+                // 正文和草稿同路径时，保留刚恢复的正文。
+                if (draftFile != null && (input == null || !draftFile.equals(file))
+                        && Files.isRegularFile(draftFile, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(draftFile);
+                }
             }
-        });
+        } catch (IOException e) {
+            log.error("删除草稿或恢复正文失败, fileId: {}", fileId, e);
+            throw new CommonException(ExceptionType.FAIL_DELETE_FILE);
+        }
+        filePersistenceService.delDraft(articleDO.getId());
         writeService.submit(new ArticleOperation.updateHasDraftById(fileId, false));
     }
 

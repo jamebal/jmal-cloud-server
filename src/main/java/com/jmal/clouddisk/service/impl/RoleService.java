@@ -333,7 +333,10 @@ public class RoleService {
     }
 
     public boolean isAdministratorsByUserId(String userId) {
-        ConsumerDO consumerDO = commonUserService.getUserInfoById(userId);
+        return isAdministrator(commonUserService.getUserInfoById(userId));
+    }
+
+    boolean isAdministrator(ConsumerDO consumerDO) {
         if (consumerDO == null) {
             return false;
         }

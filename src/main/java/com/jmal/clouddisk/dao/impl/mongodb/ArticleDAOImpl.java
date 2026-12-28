@@ -7,6 +7,8 @@ import cn.hutool.core.util.StrUtil;
 import com.jmal.clouddisk.config.FileProperties;
 import com.jmal.clouddisk.dao.IArticleDAO;
 import com.jmal.clouddisk.dao.impl.mongodb.repository.FileDocumentRepository;
+import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.lucene.LuceneQueryService;
 import com.jmal.clouddisk.model.ArchivesVO;
 import com.jmal.clouddisk.model.ArticleDTO;
@@ -19,7 +21,9 @@ import com.jmal.clouddisk.service.impl.CommonFileService;
 import com.jmal.clouddisk.util.JacksonUtil;
 import com.jmal.clouddisk.util.MongoUtil;
 import com.jmal.clouddisk.util.MyFileUtils;
+import com.jmal.clouddisk.util.UploadPaths;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -32,13 +36,19 @@ import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Repository;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 
 @Repository
 @RequiredArgsConstructor
 @ConditionalOnProperty(name = "jmalcloud.datasource.type", havingValue = "mongodb")
+@Slf4j
 public class ArticleDAOImpl implements IArticleDAO {
 
     private final MongoTemplate mongoTemplate;
@@ -221,15 +231,31 @@ public class ArticleDAOImpl implements IArticleDAO {
         if (fileDocument == null || fileDocument.getDraft() == null) {
             return;
         }
-        FileDocument draft = JacksonUtil.parseObject(fileDocument.getDraft(), FileDocument.class);
-        File draftFile = Paths.get(fileProperties.getRootDir(), username, draft.getPath(), draft.getName()).toFile();
-        FileUtil.del(draftFile);
-
-        File file = Paths.get(fileProperties.getRootDir(), username, fileDocument.getPath(), fileDocument.getName()).toFile();
-        FileUtil.writeString(fileDocument.getContentText(), file, StandardCharsets.UTF_8);
+        String draftJson = fileDocument.getDraft();
+        FileDocument draft = CharSequenceUtil.isBlank(draftJson) ? null : JacksonUtil.parseObject(draftJson, FileDocument.class);
+        try {
+            Path root = Path.of(fileProperties.getRootDir()).toRealPath();
+            Path draftFile = draft == null ? null : UploadPaths.local(root, UploadPaths.userPath(username, UploadPaths.directory(draft.getPath()))
+                    .resolve(UploadPaths.segment(draft.getName())), false);
+            Path file = UploadPaths.local(root, UploadPaths.userPath(username, UploadPaths.directory(fileDocument.getPath()))
+                    .resolve(UploadPaths.segment(fileDocument.getName())), false);
+            String contentText = fileDocument.getContentText();
+            if (contentText != null) {
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, contentText, StandardCharsets.UTF_8, StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+            }
+            if (draftFile != null && (contentText == null || !draftFile.equals(file))
+                    && Files.isRegularFile(draftFile, LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(draftFile);
+            }
+        } catch (IOException e) {
+            log.error("删除草稿或恢复正文失败, fileId: {}", fileId, e);
+            throw new CommonException(ExceptionType.FAIL_DELETE_FILE);
+        }
         Update update = new Update();
         update.unset(Constants.CONTENT_DRAFT);
-        mongoTemplate.upsert(query, update, CommonFileService.COLLECTION_NAME);
+        mongoTemplate.updateFirst(query, update, FileDocument.class, CommonFileService.COLLECTION_NAME);
     }
 
     @Override

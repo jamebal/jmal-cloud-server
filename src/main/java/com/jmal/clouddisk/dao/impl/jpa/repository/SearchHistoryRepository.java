@@ -27,6 +27,10 @@ public interface SearchHistoryRepository extends JpaRepository<SearchOptionHisto
     List<SearchOptionHistoryDO> findByUserIdAndKeywordLike(String userId, String keyword, Pageable pageable);
 
     @Modifying
+    @Query("delete from SearchOptionHistoryDO s where s.id = :id and s.userId = :userId")
+    void deleteByIdAndUserId(String id, String userId);
+
+    @Modifying
     @Query("delete from SearchOptionHistoryDO s where s.userId = :userId")
     void deleteAllByUserId(String userId);
 }

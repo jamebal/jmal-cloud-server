@@ -70,6 +70,16 @@ public class UserDAOImpl implements IUserDAO {
     }
 
     @Override
+    public boolean updateExisting(String userId, String expectedPasswordHash, MyUpdate myUpdate) {
+        Criteria criteria = Criteria.where("_id").is(userId);
+        if (expectedPasswordHash != null) {
+            criteria.and("password").is(expectedPasswordHash);
+        }
+        Update update = MongoQueryUtil.toMongoUpdate(myUpdate, UserField.allFields());
+        return mongoTemplate.updateFirst(Query.query(criteria), update, ConsumerDO.class).getMatchedCount() > 0;
+    }
+
+    @Override
     public ConsumerDO findByUsername(String username) {
         Query query = new Query();
         query.addCriteria(Criteria.where(IUserService.USERNAME).is(username));

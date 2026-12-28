@@ -4,6 +4,9 @@ import cn.hutool.core.text.CharSequenceUtil;
 import cn.hutool.core.util.RandomUtil;
 import com.jmal.clouddisk.dao.IFileDAO;
 import com.jmal.clouddisk.dao.ITagDAO;
+import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
+import com.jmal.clouddisk.service.ShareAccess;
 import com.jmal.clouddisk.lucene.LuceneQueryService;
 import com.jmal.clouddisk.model.Tag;
 import com.jmal.clouddisk.model.TagDO;
@@ -35,6 +38,8 @@ public class TagService {
 
     private final LuceneQueryService luceneQueryService;
 
+    private final UserLoginHolder userLoginHolder;
+
     /**
      * 标签列表
      * @param userId userId
@@ -50,6 +55,26 @@ public class TagService {
                 })
                 .sorted()
                 .collect(Collectors.toList());
+    }
+
+    public List<TagDTO> listFileTags() {
+        String userId = userLoginHolder.getUserId();
+        ShareAccess.requireOwner(userId, userId);
+        return list(userId);
+    }
+
+    public TagDO requireFileTag(String userId, String id) {
+        TagDO tag = CharSequenceUtil.isBlank(id) ? null : getTagInfo(id);
+        ShareAccess.requireOwner(userId, tag == null ? null : tag.getUserId());
+        return tag;
+    }
+
+    public TagDO requireSiteTag(String id) {
+        TagDO tag = getTagInfo(id);
+        if (tag == null || CharSequenceUtil.isNotBlank(tag.getUserId())) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return tag;
     }
 
     /**
@@ -140,10 +165,19 @@ public class TagService {
         if (tag1 == null) {
             return ResultUtil.warning("该标签不存在");
         }
-        if (tagDAO.existsByNameAndIdNot(tagDTO.getName(), tagDTO.getId())) {
-            return ResultUtil.warning("该标签名称已存在");
+        if (CharSequenceUtil.isBlank(tag1.getUserId())) {
+            if (tagDAO.existsByNameAndIdNot(tagDTO.getName(), tagDTO.getId())) {
+                return ResultUtil.warning("该标签名称已存在");
+            }
+            tagDTO.setSlug(getSlug(tagDTO));
+        } else {
+            TagDO sameName = getTagInfo(tag1.getUserId(), tagDTO.getName());
+            if (sameName != null && !tag1.getId().equals(sameName.getId())) {
+                return ResultUtil.warning("该标签名称已存在");
+            }
+            tagDTO.setSlug(tagDTO.getName());
         }
-        tagDTO.setSlug(getSlug(tagDTO));
+        tagDTO.setUserId(tag1.getUserId());
         TagDO tag = new TagDO();
         BeanUtils.copyProperties(tagDTO, tag);
         tagDAO.save(tag);
@@ -201,7 +235,19 @@ public class TagService {
         if (tagDTOList == null) {
             return new ArrayList<>();
         }
-        return tagDTOList.parallelStream().map(tagDTO -> getTagIdByName(tagDTO.getName(), tagDTO.getColor(), userId)).collect(Collectors.toList());
+        return tagDTOList.stream().map(tagDTO -> {
+            if (CharSequenceUtil.isBlank(tagDTO.getId())) {
+                return getTagIdByName(tagDTO.getName(), tagDTO.getColor(), userId);
+            }
+            TagDO tag = requireFileTag(userId, tagDTO.getId());
+            String color = tagDTO.getColor();
+            if (CharSequenceUtil.isNotBlank(color) && !color.equals(tag.getColor())) {
+                updateFileDocumentTag(color, tag.getName(), tag);
+                tag.setColor(color);
+                tagDAO.save(tag);
+            }
+            return toFileTag(tag);
+        }).toList();
     }
 
     private Tag getTagIdByName(String tagName, String color, String userId) {
@@ -217,7 +263,7 @@ public class TagService {
             }
             if (tagChange) {
                 // 更改了标签, 则需修改fileDocument中tags
-                updateFilDocumentTag(color, tagName, tag);
+                updateFileDocumentTag(color, tagName, tag);
             }
         }
         if (CharSequenceUtil.isNotBlank(userId)) {
@@ -229,11 +275,15 @@ public class TagService {
         tag.setName(tagName);
         tag.setSlug(tagName);
         tagDAO.save(tag);
-        Tag fileDocumentTag = new Tag();
-        fileDocumentTag.setTagId(tag.getId());
-        fileDocumentTag.setName(tagName);
-        fileDocumentTag.setColor(tag.getColor());
-        return fileDocumentTag;
+        return toFileTag(tag);
+    }
+
+    private static Tag toFileTag(TagDO tag) {
+        Tag fileTag = new Tag();
+        fileTag.setTagId(tag.getId());
+        fileTag.setName(tag.getName());
+        fileTag.setColor(tag.getColor());
+        return fileTag;
     }
 
     /**
@@ -242,7 +292,7 @@ public class TagService {
      * @param tagName 新的标签名
      * @param tag 标签
      */
-    private void updateFilDocumentTag(String color, String tagName, TagDO tag) {
+    private void updateFileDocumentTag(String color, String tagName, TagDO tag) {
         fileDAO.updateTagInfoInFiles(tag.getId(), tagName, color);
     }
 
@@ -263,6 +313,8 @@ public class TagService {
         if (tagIdList == null || tagIdList.isEmpty()) {
             return;
         }
+        String userId = userLoginHolder.getUserId();
+        tagIdList.forEach(id -> requireFileTag(userId, id));
         List<TagDTO> tagDTOList = new ArrayList<>();
         for (int i = 0; i < tagIdList.size(); i++) {
             TagDTO tagDTO = new TagDTO();

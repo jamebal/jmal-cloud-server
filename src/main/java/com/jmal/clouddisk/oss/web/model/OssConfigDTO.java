@@ -47,7 +47,7 @@ public class OssConfigDTO implements Reflective {
     @Schema(name = "pathStyleAccessEnabled", title = "pathStyleAccessEnabled", description = "启用路径风格访问以访问S3对象，而非DNS风格访问")
     private Boolean pathStyleAccessEnabled;
 
-    @Schema(name = "proxyEnabled", title = "proxyEnabled", description = "是否启用 S3 代理功能, 启用后上传下载流量会通过jmalcloud服务中转, 默认关闭")
+    @Schema(name = "proxyEnabled", title = "proxyEnabled", description = "是否启用 S3 代理功能（默认关闭）。浏览器预览及无法安全签发直链的下载仍经服务中转。")
     private Boolean proxyEnabled;
 
     public OssConfigDO toOssConfigDO(OssConfigDO ossConfigDO, TextEncryptor textEncryptor) {

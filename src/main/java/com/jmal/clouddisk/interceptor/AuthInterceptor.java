@@ -192,7 +192,7 @@ public class AuthInterceptor implements HandlerInterceptor {
             if (hashPassword == null) {
                 return null;
             }
-            String username = TokenUtil.getTokenKey(jmalToken, hashPassword);
+            String username = TokenUtil.getTokenKey(jmalToken, hashPassword, TokenUtil.SCOPE_SESSION);
             if (username == null && request != null) {
                 String refreshToken = getCookie(request, REFRESH_TOKEN);
                 if (CharSequenceUtil.isBlank(refreshToken)) {
@@ -213,7 +213,7 @@ public class AuthInterceptor implements HandlerInterceptor {
      * 自动续token
      */
     private String renewJmalToken(HttpServletRequest request, HttpServletResponse response, String name, String hashPassword, String refreshToken) {
-        String username = TokenUtil.getTokenKey(refreshToken, hashPassword);
+        String username = TokenUtil.getTokenKey(refreshToken, hashPassword, TokenUtil.SCOPE_REFRESH);
         if (name.equals(username)) {
             boolean rememberMe = Boolean.parseBoolean(getCookie(request, REMEMBER_NAME));
             String jmalToken = generateJmalToken(hashPassword, username);
@@ -254,7 +254,7 @@ public class AuthInterceptor implements HandlerInterceptor {
         LocalDateTime jmalTokenExpiration = LocalDateTime.now();
         // jmal-token 期限为2小时
         jmalTokenExpiration = jmalTokenExpiration.plusSeconds(TWO_HOURS_IN_SECONDS);
-        return TokenUtil.createToken(username, hashPassword, jmalTokenExpiration);
+        return TokenUtil.createToken(username, hashPassword, jmalTokenExpiration, TokenUtil.SCOPE_SESSION);
     }
 
     /**
@@ -272,7 +272,8 @@ public class AuthInterceptor implements HandlerInterceptor {
         int refreshMaxAge = rememberMe ? NINETY_DAYS_IN_SECONDS : SECONDS_IN_DAY;
         refreshTokenExpiration = refreshTokenExpiration.plusSeconds(refreshMaxAge);
 
-        addHttpOnlyCookie(request, response, REFRESH_TOKEN, TokenUtil.createToken(username, hashPassword, refreshTokenExpiration), refreshMaxAge);
+        String refreshToken = TokenUtil.createToken(username, hashPassword, refreshTokenExpiration, TokenUtil.SCOPE_REFRESH);
+        addHttpOnlyCookie(request, response, REFRESH_TOKEN, refreshToken, refreshMaxAge);
         addHttpOnlyCookie(request, response, REMEMBER_NAME, String.valueOf(rememberMe), refreshMaxAge);
 
         setJmalTokenCookie(request, response, username, jmalToken);

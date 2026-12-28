@@ -41,7 +41,7 @@ public class FileHistoryDAOImpl implements IFileHistoryDAO {
         Query query = new Query();
         query.addCriteria(Criteria.where("_id").is(fileHistoryId));
         GridFSFile gridFSFile = gridFsTemplate.findOne(query);
-        if (gridFSFile.getMetadata() == null) {
+        if (gridFSFile == null || gridFSFile.getMetadata() == null) {
             return null;
         }
         return new FileHistoryDTO(gridFSFile);
@@ -49,7 +49,9 @@ public class FileHistoryDAOImpl implements IFileHistoryDAO {
 
     @Override
     public InputStream getInputStream(String fileId, String fileHistoryId) throws IOException {
-        return gridFsTemplate.getResource(fileId).getInputStream();
+        Query query = Query.query(Criteria.where("_id").is(fileHistoryId).and(Constants.FILENAME).is(fileId));
+        GridFSFile version = gridFsTemplate.findOne(query);
+        return version == null ? null : gridFsTemplate.getResource(version).getInputStream();
     }
 
     @Override

@@ -14,6 +14,7 @@ import com.jmal.clouddisk.dao.util.MyUpdate;
 import com.jmal.clouddisk.dao.util.PageableUtil;
 import com.jmal.clouddisk.dao.util.QuerySpecificationUtil;
 import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.model.query.QueryUserDTO;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.model.rbac.Personalization;
@@ -106,6 +107,19 @@ public class UserDAOJpaImpl implements IUserDAO, IWriteCommon<ConsumerDO> {
             future.get(10, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new CommonException(e.getMessage());
+        }
+    }
+
+    @Override
+    public boolean updateExisting(String userId, String expectedPasswordHash, MyUpdate update) {
+        var future = writeService.submit(new UserOperation.UpdateExisting(userId, expectedPasswordHash, update));
+        try {
+            return future.get(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new CommonException(ExceptionType.SYSTEM_ERROR);
+        } catch (Exception e) {
+            throw new CommonException(ExceptionType.SYSTEM_ERROR);
         }
     }
 

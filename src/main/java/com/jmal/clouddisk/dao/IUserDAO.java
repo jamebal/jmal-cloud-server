@@ -23,6 +23,9 @@ public interface IUserDAO {
 
     void upsert(MyQuery myQuery, MyUpdate myUpdate);
 
+    /** Updates an existing row/document without inserting. A non-null hash must still match at write time. */
+    boolean updateExisting(String userId, String expectedPasswordHash, MyUpdate update);
+
     ConsumerDO findByUsername(String username);
 
     ConsumerDO findOneByCreatorTrue();

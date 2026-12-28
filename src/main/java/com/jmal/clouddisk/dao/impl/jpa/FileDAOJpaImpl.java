@@ -546,7 +546,7 @@ public class FileDAOJpaImpl implements IFileDAO {
 
     @Override
     public List<FileDocument> findAllAndRemoveByMountFileIdPrefix(String fileId) {
-        String idPrefixForLike = fileId + "%";
+        String idPrefixForLike = MyQuery.escapeLikeSpecialChars(fileId) + (fileId.endsWith("/") ? "%" : "");
         List<FileMetadataDO> fileMetadataDOList = fileMetadataRepository.findAllByMountFileIdPrefix(idPrefixForLike);
         if (fileMetadataDOList.isEmpty()) {
             return List.of();
@@ -568,7 +568,7 @@ public class FileDAOJpaImpl implements IFileDAO {
     }
 
     private List<FileMetadataDO> findAllByIdPrefix(String fileId) {
-        String pathPrefixForLike = fileId + "%";
+        String pathPrefixForLike = MyQuery.escapeLikeSpecialChars(fileId) + (fileId.endsWith("/") ? "%" : "");
         return fileMetadataRepository.findAllByIdPrefix(pathPrefixForLike);
     }
 

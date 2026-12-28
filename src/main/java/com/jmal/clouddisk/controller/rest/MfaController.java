@@ -53,7 +53,9 @@ public class MfaController {
         }
 
         // 验证成功！将密钥与用户绑定并启用MFA
-        userService.enableMfa(userLoginHolder.getUserId(), request.secret());
+        if (!userService.enableMfaIfDisabled(userLoginHolder.getUserId(), request.secret())) {
+            throw new CommonException(ExceptionType.EXISTING_RESOURCES.getCode(), "MFA已启用");
+        }
 
         return ResultUtil.success();
     }

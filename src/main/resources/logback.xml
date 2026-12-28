@@ -126,6 +126,14 @@
         第一种把<root level="INFO">改成<root level="DEBUG">这样就会打印sql，不过这样日志那边会出现很多其他消息
         第二种就是单独给mapper下目录配置DEBUG模式，代码如下，这样配置sql语句会打印，其他还是正常DEBUG级别：
      -->
+    <!-- Do not log raw request URLs/arguments or database command and bind values carrying credentials. -->
+    <logger name="org.springframework.web.servlet.DispatcherServlet" level="INFO"/>
+    <logger name="org.springframework.web.method.support.InvocableHandlerMethod" level="INFO"/>
+    <logger name="org.springframework.data.mongodb.core.MongoTemplate" level="INFO"/>
+    <logger name="org.mongodb.driver.protocol.command" level="INFO"/>
+    <logger name="org.hibernate.orm.jdbc.bind" level="OFF"/>
+    <logger name="org.hibernate.internal.util.EntityPrinter" level="OFF"/>
+
     <root level="DEBUG">
         <appender-ref ref="CONSOLE" />
         <appender-ref ref="INFO_FILE" />

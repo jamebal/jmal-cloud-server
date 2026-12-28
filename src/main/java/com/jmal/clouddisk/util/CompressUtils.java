@@ -1,24 +1,32 @@
 package com.jmal.clouddisk.util;
 
-import cn.hutool.core.io.FileUtil;
 import com.jmal.clouddisk.exception.CommonException;
 import com.jmal.clouddisk.exception.ExceptionType;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.archivers.zip.AsiExtraField;
+import org.apache.commons.compress.archivers.zip.UnixStat;
+import org.apache.commons.compress.archivers.zip.ZipFile;
+import org.apache.commons.compress.compressors.bzip2.BZip2Utils;
+import org.apache.commons.compress.compressors.gzip.GzipUtils;
+import org.apache.commons.compress.compressors.xz.XZUtils;
 import org.apache.tools.zip.ZipEntry;
 import org.apache.tools.zip.ZipOutputStream;
 import org.jetbrains.annotations.NotNull;
 
 import java.io.*;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 /**
  * 压缩解压工具类（基于 7z 命令）
@@ -34,6 +42,11 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 @Slf4j
 public class CompressUtils {
+    private static final Pattern LISTING_FIELD = Pattern.compile("([A-Za-z0-9 _-]+) =(?: (.*))?", Pattern.DOTALL);
+    private static final Pattern LINK_ATTRIBUTES = Pattern.compile("(?:^|\\s)l[rwxstST-]{9}(?:$|\\s)");
+    private static final Pattern LISTING_SIZE = Pattern.compile("[0-9]+");
+    private static final Pattern LISTING_DATE = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}(?: .*)?");
+    private static final Pattern DIRECTORY_MODE = Pattern.compile("d[rwxstST-]{9}");
 
     // ==================== 安全配置常量 ====================
 
@@ -176,36 +189,44 @@ public class CompressUtils {
     public static void decompress(String filePath, String outputDir, boolean isWrite)
             throws IOException, InterruptedException {
 
-        File file = new File(filePath);
-        if (!file.exists()) {
-            throw new CommonException(ExceptionType.FILE_NOT_FIND.getCode(), "文件不存在: " + filePath);
+        File archive = new File(filePath);
+        if (!Files.isRegularFile(archive.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new CommonException(ExceptionType.FILE_NOT_FIND);
         }
-
-        // 验证输出目录安全性
-        Path outputPath = validateAndCreateOutputDirectory(outputDir);
-
-        String compressionType = DetectArchiveType.detectType(filePath);
-        log.debug("检测到压缩类型: {}, 文件: {}", compressionType, file.getName());
-
-        if (!isWrite) {
-            // 仅创建空文件结构
-            extractEmptyFiles(file, outputPath.toFile());
-            return;
+        String archiveType = DetectArchiveType.detectType(filePath);
+        if (isWrite && !isSupportedType(archiveType)) {
+            throw new CommonException(ExceptionType.UNRECOGNIZED_FILE);
         }
+        Path output = Path.of(outputDir).toAbsolutePath().normalize();
+        stageExtraction(output, stage -> {
+            inspectArchive(archive, archiveType, stage, !isWrite);
+            if (isWrite) {
+                decompress7z(archive, archiveType, stage);
+            }
+        });
+    }
 
-        // 验证压缩类型
-        if (!isSupportedType(compressionType)) {
-            throw new CommonException(ExceptionType.UNRECOGNIZED_FILE.getCode(),
-                    "不支持的压缩格式: " + compressionType);
+    @FunctionalInterface
+    interface Extraction {
+        void run(Path stage) throws IOException, InterruptedException;
+    }
+
+    static void stageExtraction(Path output, Extraction extraction) throws IOException, InterruptedException {
+        Path filesystemRoot = output.getRoot();
+        Path relative = filesystemRoot.relativize(output);
+        UploadPaths.local(filesystemRoot, relative, true);
+        // Keep all unverified output outside the user storage tree.
+        Path stage = Files.createTempDirectory("jmal-extract-");
+        try {
+            extraction.run(stage);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException();
+            }
+            validateExtractedTree(stage);
+            mergeExtractedTree(stage, output);
+        } finally {
+            deleteStagedTree(stage);
         }
-
-        // 使用 7z 解压
-        decompress7z(file, outputPath);
-
-        // 解压后安全验证
-        postExtractionValidation(outputPath);
-
-        log.debug("✅ 解压完成: {}", file.getName());
     }
 
     /**
@@ -219,67 +240,21 @@ public class CompressUtils {
     }
 
     /**
-     * 验证并创建输出目录
-     */
-    private static Path validateAndCreateOutputDirectory(String outputDir) throws IOException {
-        if (outputDir == null || outputDir.trim().isEmpty()) {
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "输出目录不能为空");
-        }
-
-        // 验证路径安全性（防止命令注入）
-        if (!isValidOutputPath(outputDir)) {
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "输出目录包含非法字符: " + outputDir);
-        }
-
-        Path path = Paths.get(outputDir).toAbsolutePath().normalize();
-
-        // 创建目录
-        Files.createDirectories(path);
-
-        // 确保是目录
-        if (!Files.isDirectory(path)) {
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "输出路径不是目录: " + outputDir);
-        }
-
-        // 检查是否是符号链接
-        if (Files.isSymbolicLink(path)) {
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "输出目录不能是符号链接: " + outputDir);
-        }
-
-        return path.toRealPath();
-    }
-
-    /**
-     * 验证输出路径是否安全（防止命令注入）
-     */
-    private static boolean isValidOutputPath(String path) {
-        if (path == null || path.trim().isEmpty()) {
-            return false;
-        }
-
-        try {
-            Path pathObj = Paths.get(path).normalize();
-            String normalized = pathObj.toString();
-
-            // 排除法：只禁止明确的危险字符
-            // 禁止命令注入字符: ; & | $ ` < >
-            // 禁止路径遍历: ..
-            return !normalized.matches(".*[;&|$`<>].*") && !normalized.contains("..");
-        } catch (InvalidPathException e) {
-            return false;
-        }
-    }
-
-    /**
      * 使用 7z 命令解压
      */
-    private static void decompress7z(File archiveFile, Path outputPath) throws IOException, InterruptedException {
+    private static void decompress7z(File archiveFile, String archiveType, Path outputPath) throws IOException, InterruptedException {
         String outputDir = outputPath.toString();
 
         List<String> command = new ArrayList<>();
         command.add("7z");
         command.add("x");
         command.add(archiveFile.getAbsolutePath());
+        switch (archiveType) {
+            case "zip", "jar" -> command.add("-tzip");
+            case "tar" -> command.add("-ttar");
+            default -> {
+            }
+        }
         command.add("-o" + outputDir);
         command.add("-y");
         // 跳过已存在的文件
@@ -300,87 +275,213 @@ public class CompressUtils {
         executeCommand(pb);
     }
 
-    /**
-     * 提取空文件结构（仅创建目录和空文件）
-     */
-    public static void extractEmptyFiles(File archiveFile, File outputDir)
+    public static void extractEmptyFiles(File archiveFile, File outputDir) throws IOException, InterruptedException {
+        decompress(archiveFile.getPath(), outputDir.getPath(), false);
+    }
+
+    private static void inspectArchive(File archive, String archiveType, Path stage, boolean createPreview)
             throws IOException, InterruptedException {
-
-        if (!archiveFile.exists()) {
-            throw new CommonException(ExceptionType.FILE_NOT_FIND.getCode(), "压缩文件不存在: " + archiveFile.getAbsolutePath());
+        if ("zip".equals(archiveType) || "jar".equals(archiveType)) {
+            inspectZip(archive, stage, createPreview);
+            return;
         }
+        boolean tar = "tar".equals(archiveType);
+        if (tar) {
+            inspectTar(archive, stage, createPreview);
+        }
+        Path listing = Files.createTempFile("jmal-archive-", ".list");
+        try {
+            List<String> arguments = new ArrayList<>(List.of("7z", "l", "-slt", "-ba", archive.getAbsolutePath()));
+            if (tar) {
+                // 同时核对 7z 实际读取的 TAR 路径，包括扩展头中的路径。
+                arguments.add("-ttar");
+            }
+            ProcessBuilder command = new ProcessBuilder(arguments);
+            command.redirectOutput(listing.toFile());
+            command.redirectError(ProcessBuilder.Redirect.DISCARD);
+            executeCommand(command);
+            try (BufferedReader reader = Files.newBufferedReader(listing, StandardCharsets.UTF_8)) {
+                inspectListing(reader, stage, createPreview && !tar, anonymousStreamName(archiveType, archive.getName()));
+            }
+        } finally {
+            Files.deleteIfExists(listing);
+        }
+    }
 
-        List<String> command = new ArrayList<>();
-        command.add("7z");
-        command.add("l");
-        command.add("-slt");
-        command.add(archiveFile.getAbsolutePath());
-        ProcessBuilder pb = new ProcessBuilder(command);
-        Process proc = pb.start();
-
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-
-            String line;
-            String currentPath = null;
-            boolean isFolder = false;
-            String attributes = null;
-
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-
-                if (line.startsWith("Path = ")) {
-                    currentPath = line.substring(7).trim();
-                } else if (line.startsWith("Folder = ")) {
-                    isFolder = line.substring(9).trim().equals("+");
-                } else if (line.startsWith("Attributes = ")) {
-                    // 读取属性字段
-                    attributes = line.substring(13).trim();
-                } else if (line.isEmpty() && currentPath != null) {
-                    // 综合判断是否为文件夹
-                    boolean isFolderFinal = determineFolderType(currentPath, isFolder, attributes);
-                    // 安全检查
-                    if (isValidFilePath(currentPath)) {
-                        try {
-                            Path targetPath = outputDir.toPath().resolve(currentPath).normalize();
-
-                            // 确保在输出目录内
-                            if (targetPath.startsWith(outputDir.toPath())) {
-                                if (isFolderFinal) {
-                                    FileUtil.mkdir(targetPath);
-                                } else {
-                                    FileUtil.mkdir(targetPath.getParent());
-                                    if (!Files.exists(targetPath)) {
-                                        Files.createFile(targetPath);
-                                    }
-                                }
-                            } else {
-                                log.warn("跳过不安全的路径: {}", currentPath);
-                            }
-                        } catch (InvalidPathException e) {
-                            log.warn("无效路径: {}", currentPath);
-                        }
+    private static void inspectZip(File archive, Path stage, boolean createPreview) throws IOException {
+        try (ZipFile zip = ZipFile.builder().setPath(archive.toPath()).setCharset(Charset.forName("IBM437")).get()) {
+            int count = 0;
+            for (var entries = zip.getEntries(); entries.hasMoreElements(); ) {
+                var entry = entries.nextElement();
+                checkEntryCount(++count);
+                int type = entry.getUnixMode() & UnixStat.FILE_TYPE_FLAG;
+                if (entry.isUnixSymlink() || (type != 0 && type != UnixStat.FILE_FLAG && type != UnixStat.DIR_FLAG)) {
+                    throw new IOException("压缩文件包含链接或特殊文件");
+                }
+                for (var extra : entry.getExtraFields()) {
+                    if (extra instanceof AsiExtraField unix && unix.isLink()) {
+                        throw new IOException("压缩文件包含链接");
                     }
+                }
+                // Unicode 扩展字段可能会替换中央目录里的原始名称。
+                var rawName = new String(entry.getRawName(), StandardCharsets.US_ASCII);
+                if (!rawName.equals(entry.getName())) {
+                    inspectEntry(stage, rawName, entry.isDirectory(), null, false);
+                }
+                inspectEntry(stage, entry.getName(), entry.isDirectory(), null, createPreview);
+            }
+        }
+    }
 
-                    currentPath = null;
-                    isFolder = false;
+    private static void inspectTar(File archive, Path stage, boolean createPreview) throws IOException {
+        try (var input = new TarArchiveInputStream(Files.newInputStream(archive.toPath()))) {
+            int count = 0;
+            for (TarArchiveEntry entry = input.getNextEntry(); entry != null; entry = input.getNextEntry()) {
+                checkEntryCount(++count);
+                if (!entry.isCheckSumOK()) {
+                    throw new IOException("压缩文件目录格式无效");
+                }
+                if (entry.isSymbolicLink() || entry.isLink() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO()) {
+                    throw new IOException("压缩文件包含链接或特殊文件");
+                }
+                inspectEntry(stage, entry.getName(), entry.isDirectory(), null, createPreview);
+            }
+        }
+    }
+
+    private static String anonymousStreamName(String archiveType, String archiveName) {
+        String name = switch (archiveType) {
+            case "bzip2" -> BZip2Utils.getUncompressedFileName(archiveName);
+            case "xz" -> XZUtils.getUncompressedFileName(archiveName);
+            case "gzip" -> GzipUtils.getUncompressedFileName(archiveName);
+            default -> null;
+        };
+        return archiveName.equals(name) ? name + "~" : name;
+    }
+
+    static void inspectListing(BufferedReader reader, Path stage, boolean createPreview, String anonymousStreamName)
+            throws IOException {
+        Set<String> seenKeys = new HashSet<>();
+        String entry = null;
+        boolean hasNumericSize = false;
+        boolean hasDirectoryMetadata = false;
+        boolean folder = false;
+        String attributes = null;
+        int count = 0;
+        for (String line = reader.readLine(); ; line = reader.readLine()) {
+            if (line == null || line.isEmpty()) {
+                if (!seenKeys.isEmpty()) {
+                    boolean anonymous = entry == null;
+                    if (!seenKeys.contains("Size")
+                            || (anonymous && (!seenKeys.contains("Packed Size") || folder
+                                    || (attributes != null && attributes.startsWith("D"))))
+                            || (!anonymous && !hasNumericSize && !(folder && hasDirectoryMetadata))) {
+                        throw new IOException("压缩文件目录格式无效");
+                    }
+                    if (++count > 1 && anonymousStreamName != null) {
+                        throw new IOException("压缩文件目录格式无效");
+                    }
+                    checkEntryCount(count);
+                    inspectEntry(stage, anonymous ? anonymousStreamName : entry, folder, attributes, createPreview);
+                    seenKeys.clear();
+                    entry = null;
+                    hasNumericSize = false;
+                    hasDirectoryMetadata = false;
+                    folder = false;
+                    attributes = null;
+                }
+                if (line == null) {
+                    return;
+                }
+                continue;
+            }
+            var field = LISTING_FIELD.matcher(line);
+            if (!field.matches()) {
+                throw new IOException("压缩文件目录格式无效");
+            }
+            String key = field.group(1);
+            String value = field.group(2) == null ? "" : field.group(2);
+            if ((seenKeys.isEmpty() && !key.equals("Path") && (anonymousStreamName == null || !key.equals("Size")))
+                    || (key.equals("Path") && !seenKeys.isEmpty())
+                    || !seenKeys.add(key)) {
+                throw new IOException("压缩文件目录格式无效");
+            }
+            switch (key) {
+                case "Path" -> {
+                    if (value.isEmpty()) {
+                        throw new IOException("压缩文件目录格式无效");
+                    }
+                    entry = value;
+                }
+                case "Size", "Packed Size" -> {
+                    boolean numeric = LISTING_SIZE.matcher(value).matches();
+                    if (!numeric && !value.isEmpty()) {
+                        throw new IOException("压缩文件目录格式无效");
+                    }
+                    if (key.equals("Size")) {
+                        hasNumericSize = numeric;
+                    } else {
+                        hasDirectoryMetadata |= numeric;
+                    }
+                }
+                case "Folder" -> {
+                    if (!value.equals("+") && !value.equals("-")) {
+                        throw new IOException("压缩文件目录格式无效");
+                    }
+                    folder = value.equals("+");
+                }
+                case "Modified" -> hasDirectoryMetadata |= LISTING_DATE.matcher(value).matches();
+                case "Attributes", "Mode" -> {
+                    if (LINK_ATTRIBUTES.matcher(value).find()) {
+                        throw new IOException("压缩文件包含符号链接");
+                    }
+                    if (key.equals("Attributes")) {
+                        attributes = value;
+                        hasDirectoryMetadata |= value.startsWith("D");
+                    } else {
+                        hasDirectoryMetadata |= DIRECTORY_MODE.matcher(value).matches();
+                    }
+                }
+                case "Symbolic Link", "Hard Link" -> {
+                    if (!value.isEmpty()) {
+                        throw new IOException("压缩文件包含链接");
+                    }
+                }
+                default -> {
                 }
             }
         }
+    }
 
-        boolean finished = proc.waitFor(COMMAND_TIMEOUT_MINUTES, TimeUnit.MINUTES);
-        if (!finished) {
-            proc.destroyForcibly();
-            throw new IOException("7z 列表命令执行超时");
+    private static void checkEntryCount(int count) throws IOException {
+        if (count > MAX_FILE_COUNT) {
+            throw new IOException("压缩文件包含过多条目");
         }
+    }
 
-        int exitCode = proc.exitValue();
-        if (exitCode != 0) {
-            log.warn("7z 列表命令退出码: {}", exitCode);
+    private static void inspectEntry(Path stage, String name, boolean folder, String attributes, boolean createPreview)
+            throws IOException {
+        boolean isDirectory = determineFolderType(name, folder, attributes);
+        String relative = name.replace('\\', '/');
+        while (relative.startsWith("./")) {
+            relative = relative.substring(2);
         }
-
-        // 解压后安全验证
-        postExtractionValidation(outputDir.toPath());
+        if (isDirectory && (relative.isEmpty() || relative.equals("."))) {
+            return;
+        }
+        Path entry = UploadPaths.relative(relative);
+        if (!createPreview || !isValidFilePath(relative)) {
+            return;
+        }
+        Path target = UploadPaths.local(stage, entry, isDirectory);
+        if (isDirectory) {
+            Files.createDirectories(target);
+        } else {
+            Files.createDirectories(target.getParent());
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createFile(target);
+            }
+        }
     }
 
     /**
@@ -520,82 +621,93 @@ public class CompressUtils {
         return true;
     }
 
-    /**
-     * 解压后的安全验证
-     * 删除所有符号链接，防止符号链接攻击
-     * 统计文件数量和大小，防止 ZIP 炸弹
-     */
-    private static void postExtractionValidation(Path outputPath) throws IOException {
-        AtomicLong totalSize = new AtomicLong(0);
-        AtomicInteger fileCount = new AtomicInteger(0);
-        AtomicInteger symlinkCount = new AtomicInteger(0);
-        AtomicInteger escapeCount = new AtomicInteger(0);
-        Path basePath = outputPath.toRealPath();
+    private static void validateExtractedTree(Path stage) throws IOException {
+        boolean unix = stage.getFileSystem().supportedFileAttributeViews().contains("unix");
+        Files.walkFileTree(stage, new SimpleFileVisitor<>() {
+            private long bytes;
+            private int count;
 
-        Files.walkFileTree(outputPath, new SimpleFileVisitor<>() {
-            @NotNull
             @Override
-            public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) throws IOException {
-                // 检查符号链接
-                if (Files.isSymbolicLink(file)) {
-                    log.warn("检测到符号链接，删除: {}", file);
-                    Files.delete(file);
-                    symlinkCount.incrementAndGet();
-                    return FileVisitResult.CONTINUE;
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs) {
+                if (!directory.equals(stage)) {
+                    UploadPaths.segment(directory.getFileName().toString());
                 }
-
-                // 检查路径逃逸
-                Path realPath = file.toRealPath();
-                if (!realPath.startsWith(basePath)) {
-                    log.warn("检测到路径逃逸，删除: {}", file);
-                    Files.delete(file);
-                    escapeCount.incrementAndGet();
-                    return FileVisitResult.CONTINUE;
-                }
-
-                // 统计
-                if (Files.isRegularFile(file)) {
-                    long size = Files.size(file);
-                    totalSize.addAndGet(size);
-                    int count = fileCount.incrementAndGet();
-
-                    // 防止 ZIP 炸弹
-                    if (count > MAX_FILE_COUNT) {
-                        throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "文件数量超过限制 (" + MAX_FILE_COUNT + ")，疑似 ZIP 炸弹");
-                    }
-
-                    if (totalSize.get() > MAX_TOTAL_SIZE) {
-                        throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "解压总大小超过限制 (50GB)，疑似 ZIP 炸弹");
-                    }
-
-                    // 设置安全权限
-                    setSecurePermissions(file);
-                }
-
                 return FileVisitResult.CONTINUE;
             }
 
-            @NotNull
             @Override
-            public FileVisitResult preVisitDirectory(@NotNull Path dir, @NotNull BasicFileAttributes attrs) throws IOException {
-                if (Files.isSymbolicLink(dir)) {
-                    log.warn("检测到符号链接目录，删除: {}", dir);
-                    Files.delete(dir);
-                    symlinkCount.incrementAndGet();
-                    return FileVisitResult.SKIP_SUBTREE;
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                UploadPaths.segment(file.getFileName().toString());
+                if (!attrs.isRegularFile() || (unix && ((Number) Files.getAttribute(file,
+                        "unix:nlink", LinkOption.NOFOLLOW_LINKS)).longValue() != 1)) {
+                    throw new IOException("压缩文件包含链接或特殊文件");
+                }
+                if (++count > MAX_FILE_COUNT || attrs.size() > MAX_TOTAL_SIZE - bytes) {
+                    throw new IOException("解压文件数量或大小超过限制");
+                }
+                bytes += attrs.size();
+                setSecurePermissions(file);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void mergeExtractedTree(Path stage, Path output) throws IOException {
+        Path root = output.getRoot();
+        // Verify destination conflicts before creating any directories or files.
+        Files.walkFileTree(stage, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs) throws IOException {
+                UploadPaths.local(root, root.relativize(output.resolve(stage.relativize(directory))), true);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                UploadPaths.local(root, root.relativize(output.resolve(stage.relativize(file))), false);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        Files.walkFileTree(stage, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs) throws IOException {
+                Path target = output.resolve(stage.relativize(directory));
+                Files.createDirectories(UploadPaths.local(root, root.relativize(target), true));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Path target = output.resolve(stage.relativize(file));
+                UploadPaths.local(root, root.relativize(target), false);
+                try {
+                    Files.copy(file, target, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.COPY_ATTRIBUTES);
+                } catch (FileAlreadyExistsException e) {
+                    // Match 7z -aos. Existing user files are left in place.
+                    UploadPaths.local(root, root.relativize(target), false);
                 }
                 return FileVisitResult.CONTINUE;
             }
         });
+    }
 
-        if (symlinkCount.get() > 0) {
-            log.warn("⚠️ 检测并删除了 {} 个符号链接", symlinkCount.get());
-        }
+    private static void deleteStagedTree(Path stage) throws IOException {
+        Files.walkFileTree(stage, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
 
-        if (escapeCount.get() > 0) {
-            log.warn("⚠️ 检测并删除了 {} 个路径逃逸文件", escapeCount.get());
-        }
-
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
+                if (failure != null) {
+                    throw failure;
+                }
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     /**
@@ -632,46 +744,25 @@ public class CompressUtils {
     /**
      * 执行命令行工具
      */
-    private static void executeCommand(ProcessBuilder pb)
-            throws IOException, InterruptedException {
-
-        // 捕获输出用于调试
-        pb.redirectErrorStream(true);
-
-        Process process = pb.start();
-
-        // 异步读取输出（防止缓冲区满导致死锁）
-        Thread outputReader = getOutputReader(process);
-        outputReader.start();
-
-        // 等待命令完成
-        boolean finished = process.waitFor(COMMAND_TIMEOUT_MINUTES, TimeUnit.MINUTES);
-
-        if (!finished) {
-            process.destroyForcibly();
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "7z 命令执行超时（>" + COMMAND_TIMEOUT_MINUTES + " 分钟）");
+    static void executeCommand(ProcessBuilder command) throws IOException, InterruptedException {
+        if (command.redirectOutput() == ProcessBuilder.Redirect.PIPE) {
+            command.redirectErrorStream(true);
+            command.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         }
-
-        int exitCode = process.exitValue();
-        if (exitCode != 0) {
-            throw new CommonException(ExceptionType.SYSTEM_ERROR.getCode(), "7z 解压失败，退出码: " + exitCode);
-        }
-    }
-
-    private static Thread getOutputReader(Process process) {
-        Thread outputReader = new Thread(() -> {
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    log.debug("{} 输出: {}", "7z", line);
-                }
-            } catch (IOException e) {
-                log.debug("读取 {} 输出失败: {}", "7z", e.getMessage());
+        Process process = command.start();
+        try {
+            if (!process.waitFor(COMMAND_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
+                throw new IOException("7z 命令执行超时");
             }
-        }, "7z" + "-output-reader");
-        outputReader.setDaemon(true);
-        return outputReader;
+            if (process.exitValue() != 0) {
+                throw new IOException("7z 命令失败，退出码: " + process.exitValue());
+            }
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                process.onExit().join();
+            }
+        }
     }
 
 }

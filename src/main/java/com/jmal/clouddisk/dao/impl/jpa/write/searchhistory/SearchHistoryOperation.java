@@ -11,7 +11,7 @@ public final class SearchHistoryOperation {
 
     public record RemoveByUserIdAndSearchTimeLessThan(String userId, long time) implements ISearchHistoryOperation<Void> {}
 
-    public record RemoveById(String id) implements ISearchHistoryOperation<Void> {}
+    public record RemoveById(String id, String userId) implements ISearchHistoryOperation<Void> {}
 
     public record RemoveAllByUserId(String userId) implements ISearchHistoryOperation<Void> {}
 }

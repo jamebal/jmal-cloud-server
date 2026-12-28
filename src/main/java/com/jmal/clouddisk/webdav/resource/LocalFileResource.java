@@ -1,5 +1,7 @@
 package com.jmal.clouddisk.webdav.resource;
 
+import com.jmal.clouddisk.util.FileResponsePolicy;
+import com.jmal.clouddisk.util.HashUtil;
 import org.apache.catalina.WebResourceRoot;
 import org.apache.catalina.webresources.AbstractResource;
 import org.apache.juli.logging.Log;
@@ -17,6 +19,7 @@ import java.util.jar.Manifest;
 public class LocalFileResource extends AbstractResource {
 
     private static final Log log = LogFactory.getLog(LocalFileResource.class);
+    static final long COMPATIBILITY_ETAG_SIZE_LIMIT = 1024 * 1024L;
 
     private static final boolean PROPERTIES_NEED_CONVERT;
     static {
@@ -38,6 +41,8 @@ public class LocalFileResource extends AbstractResource {
     private final boolean readOnly;
     private final Manifest manifest;
     private final boolean needConvert;
+    private boolean compatibilityETagChecked;
+    private String compatibilityETag;
 
     public LocalFileResource(WebResourceRoot root, String webAppPath,
                              File resource, boolean readOnly, Manifest manifest) {
@@ -63,7 +68,38 @@ public class LocalFileResource extends AbstractResource {
 
         this.readOnly = readOnly;
         this.manifest = manifest;
-        this.needConvert = PROPERTIES_NEED_CONVERT && name.endsWith(".properties");
+        this.needConvert = convertsProperties(name);
+    }
+
+    static boolean supportsCompatibilityETag(String name) {
+        return FileResponsePolicy.isExplicitText(name) && !convertsProperties(name);
+    }
+
+    private static boolean convertsProperties(String name) {
+        return PROPERTIES_NEED_CONVERT && name.endsWith(".properties");
+    }
+
+    public String getCompatibilityETag() {
+        if (!compatibilityETagChecked) {
+            compatibilityETag = findCompatibilityETag();
+            compatibilityETagChecked = true;
+        }
+        return compatibilityETag;
+    }
+
+    private String findCompatibilityETag() {
+        if (!supportsCompatibilityETag(name)) {
+            return null;
+        }
+        try {
+            BasicFileAttributes attributes = Files.readAttributes(resource.toPath(), BasicFileAttributes.class);
+            if (attributes.isRegularFile() && attributes.size() < COMPATIBILITY_ETAG_SIZE_LIMIT) {
+                return '"' + HashUtil.fileEtag(attributes.size(), attributes.lastModifiedTime().toMillis()) + '"';
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return null;
     }
 
     @Override

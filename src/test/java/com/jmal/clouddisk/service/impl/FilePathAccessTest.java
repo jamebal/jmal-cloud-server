@@ -40,6 +40,7 @@ class FilePathAccessTest {
     @BeforeEach
     void setUp() {
         lenient().when(login.getUsername()).thenReturn("alice");
+        lenient().when(login.getUserId()).thenReturn("alice-id");
     }
 
     @ParameterizedTest

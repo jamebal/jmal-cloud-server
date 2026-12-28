@@ -35,10 +35,13 @@ public interface TrashRepository extends JpaRepository<TrashEntityDO, Long> {
 
     void deleteByPublicId(String publicId);
 
-    Optional<TrashEntityDO> findByPublicId(String publicId);
+    Optional<TrashEntityDO> findByUserIdAndPublicId(String userId, String publicId);
 
     void deleteAllByPublicIdIn(Collection<String> publicIds);
 
-    @Query("SELECT new com.jmal.clouddisk.model.file.dto.FileBaseDTO(t.publicId, t.name, t.path, t.userId, t.isFolder) FROM TrashEntityDO t WHERE t.publicId IN :ids")
-    List<FileBaseDTO> findAllTrashFileBaseDTOByIdIn(List<String> ids);
+    @Query("SELECT t.publicId FROM TrashEntityDO t WHERE t.userId = :userId AND t.publicId IN :ids")
+    List<String> findIdsByUserIdAndPublicIdIn(String userId, List<String> ids);
+
+    @Query("SELECT new com.jmal.clouddisk.model.file.dto.FileBaseDTO(t.publicId, t.name, t.path, t.userId, t.isFolder) FROM TrashEntityDO t WHERE t.userId = :userId AND t.publicId IN :ids")
+    List<FileBaseDTO> findAllTrashFileBaseDTOByUserIdAndIdIn(String userId, List<String> ids);
 }

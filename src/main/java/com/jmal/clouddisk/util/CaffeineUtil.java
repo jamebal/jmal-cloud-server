@@ -5,14 +5,12 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.jmal.clouddisk.model.rbac.ConsumerDO;
 import com.jmal.clouddisk.oss.BucketInfo;
 import com.jmal.clouddisk.webdav.MyWebdavServlet;
-import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 
@@ -54,30 +52,15 @@ public class CaffeineUtil {
      */
     public static final Cache<String, ConsumerDO> CONSUMER_USERNAME = Caffeine.newBuilder().build();
 
-    /***
-     * 已上传的分片索引
-     */
-    private static Cache<String, CopyOnWriteArrayList<Integer>> resumeCache;
-
-    /***
-     * 已写入的分片索引
-     */
-    private static Cache<String, CopyOnWriteArrayList<Integer>> writtenCache;
-
-    /***
-     * 未写入(已上传)的分片索引
-     */
-    private static Cache<String, CopyOnWriteArrayList<Integer>> unWrittenCache;
-
-    /***
-     * 分片写锁
-     */
-    private static Cache<String, Lock> chunkWriteLockCache;
+    static final long UPLOAD_FILE_LOCK_CACHE_MAX_SIZE = 4096;
 
     /**
      * 上传文件锁
      */
-    private static Cache<String, Lock> uploadFileLockCache;
+    private static final Cache<String, Lock> UPLOAD_FILE_LOCK_CACHE = Caffeine.newBuilder()
+            .maximumSize(UPLOAD_FILE_LOCK_CACHE_MAX_SIZE)
+            .expireAfterAccess(1, TimeUnit.HOURS)
+            .build();
 
     /***
      * 用户身份权限缓存
@@ -128,62 +111,8 @@ public class CaffeineUtil {
         CONSUMER_USERNAME.invalidateAll();
     }
 
-    @PostConstruct
-    public void initCache(){
-        initMyCache();
-    }
-
-    public static void initMyCache(){
-        if(resumeCache == null){
-            resumeCache = Caffeine.newBuilder().build();
-        }
-        if(writtenCache == null){
-            writtenCache = Caffeine.newBuilder().build();
-        }
-        if(unWrittenCache == null){
-            unWrittenCache = Caffeine.newBuilder().build();
-        }
-        if(chunkWriteLockCache == null){
-            chunkWriteLockCache = Caffeine.newBuilder().build();
-        }
-        if(uploadFileLockCache == null) {
-            uploadFileLockCache = Caffeine.newBuilder().build();
-        }
-    }
-
-    public static Cache<String, CopyOnWriteArrayList<Integer>> getResumeCache(){
-        if(resumeCache == null){
-            initMyCache();
-        }
-        return resumeCache;
-    }
-
-    public static Cache<String, CopyOnWriteArrayList<Integer>> getWrittenCache(){
-        if(writtenCache == null){
-            initMyCache();
-        }
-        return writtenCache;
-    }
-
-    public static Cache<String, CopyOnWriteArrayList<Integer>> getUnWrittenCacheCache(){
-        if(unWrittenCache == null){
-            initMyCache();
-        }
-        return unWrittenCache;
-    }
-
-    public static Cache<String, Lock> getChunkWriteLockCache(){
-        if(chunkWriteLockCache == null){
-            initMyCache();
-        }
-        return chunkWriteLockCache;
-    }
-
-    public static Cache<String, Lock> getUploadFileLockCache(){
-        if(uploadFileLockCache == null){
-            initMyCache();
-        }
-        return uploadFileLockCache;
+    public static Cache<String, Lock> getUploadFileLockCache() {
+        return UPLOAD_FILE_LOCK_CACHE;
     }
 
     public static void setSpaceFull(String userId) {

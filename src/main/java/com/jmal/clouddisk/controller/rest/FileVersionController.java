@@ -6,13 +6,13 @@ import com.jmal.clouddisk.model.GridFSBO;
 import com.jmal.clouddisk.model.LogOperation;
 import com.jmal.clouddisk.office.OfficeHistory;
 import com.jmal.clouddisk.service.IFileVersionService;
+import com.jmal.clouddisk.util.FileResponsePolicy;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.InputStreamResource;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -94,7 +94,7 @@ public class FileVersionController {
     @Permission("cloud:file:list")
     @LogOperatingFun(logType = LogOperation.Type.BROWSE)
     public ResponseEntity<StreamingResponseBody> previewTextStream(@RequestParam String id) {
-        return new ResponseEntity<>(fileVersionService.getStreamFileById(id), HttpStatus.OK);
+        return FileResponsePolicy.textStream(fileVersionService.getStreamFileById(id));
     }
 
 }

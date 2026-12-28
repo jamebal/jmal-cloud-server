@@ -1,7 +1,10 @@
 package com.jmal.clouddisk.controller.rest;
 
+import cn.hutool.core.text.CharSequenceUtil;
 import com.jmal.clouddisk.annotation.LogOperatingFun;
 import com.jmal.clouddisk.annotation.Permission;
+import com.jmal.clouddisk.exception.CommonException;
+import com.jmal.clouddisk.exception.ExceptionType;
 import com.jmal.clouddisk.lucene.RebuildIndexTaskService;
 import com.jmal.clouddisk.lucene.TaskProgress;
 import com.jmal.clouddisk.lucene.TaskProgressService;
@@ -16,6 +19,7 @@ import com.jmal.clouddisk.ocr.OcrService;
 import com.jmal.clouddisk.service.IAuthService;
 import com.jmal.clouddisk.service.impl.CommonUserFileService;
 import com.jmal.clouddisk.service.impl.SettingService;
+import com.jmal.clouddisk.service.impl.UserLoginHolder;
 import com.jmal.clouddisk.util.ResponseResult;
 import com.jmal.clouddisk.util.ResultUtil;
 import io.swagger.v3.oas.annotations.Operation;
@@ -47,12 +51,18 @@ public class CloudSettingController {
 
     private final OcrService ocrService;
 
+    private final UserLoginHolder userLoginHolder;
+
     @Operation(summary = "重建索引-用户")
     @GetMapping("/user/setting/sync")
     @Permission(value = "cloud:file:upload")
     @LogOperatingFun
-    public ResponseResult<Object> userSync(@RequestParam String username, String path) {
-        return rebuildIndexTaskService.sync(username, path, false);
+    public ResponseResult<Object> userSync(@RequestParam(required = false) String username, String path) {
+        String caller = userLoginHolder.getUsername();
+        if (CharSequenceUtil.isBlank(caller) || (CharSequenceUtil.isNotEmpty(username) && !caller.equals(username))) {
+            throw new CommonException(ExceptionType.PERMISSION_DENIED);
+        }
+        return rebuildIndexTaskService.sync(caller, path, false);
     }
 
     @Operation(summary = "重建索引-全盘")

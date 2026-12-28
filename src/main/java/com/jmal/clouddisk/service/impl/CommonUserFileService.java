@@ -33,6 +33,7 @@ import com.jmal.clouddisk.util.AudioFileUtils;
 import com.jmal.clouddisk.util.CaffeineUtil;
 import com.jmal.clouddisk.util.FileContentTypeUtils;
 import com.jmal.clouddisk.util.ImageExifUtil;
+import com.jmal.clouddisk.util.UploadPaths;
 import com.jmal.clouddisk.util.MyFileUtils;
 import com.jmal.clouddisk.util.TimeUntils;
 import com.jmal.clouddisk.webdav.MyWebdavServlet;
@@ -48,6 +49,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
@@ -544,29 +548,35 @@ public class CommonUserFileService {
      */
     public File createFileWithConversion(String fileName, String username, Path imagePath, InputStream inputStream) throws IOException {
 
-        Path userRoot = Paths.get(fileProperties.getRootDir(), username);
-        Path targetPath = Paths.get(fileProperties.getRootDir(), username, imagePath.toString(), fileName);
-
-        // 防止路径遍历
-        if (!targetPath.startsWith(userRoot)) {
-            throw new SecurityException("Invalid file path detected");
-        }
-
-        File targetFile;
+        Path configuredRoot = Path.of(fileProperties.getRootDir());
+        Path root = configuredRoot.toRealPath();
+        Path relative = UploadPaths.userPath(username, UploadPaths.directory(imagePath.toString()))
+                .resolve(UploadPaths.segment(fileName));
+        Path target = UploadPaths.local(root, relative, false);
         String extension = FileUtil.getSuffix(fileName);
 
         if (Constants.SUFFIX_WEBP.equals(extension) || !ImageExifUtil.needToHandle(extension)) {
-            // 保存原始图片
-            targetFile = targetPath.toFile();
-            FileUtil.writeFromStream(inputStream, targetFile);
+            try (var output = Files.newOutputStream(target, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)) {
+                inputStream.transferTo(output);
+            }
         } else {
-            // 转换为 WebP
-            String fileNameWithoutSuffix = StrUtil.removeSuffix(fileName, "." + extension);
-            targetFile = targetPath.getParent().resolve(fileNameWithoutSuffix + Constants.POINT_SUFFIX_WEBP).toFile();
-            ImageMagickProcessor.convertToWebpFile(inputStream, targetFile);
+            String webpName = StrUtil.removeSuffix(fileName, "." + extension) + Constants.POINT_SUFFIX_WEBP;
+            relative = relative.resolveSibling(webpName);
+            target = UploadPaths.local(root, relative, false);
+            Path staged = Files.createTempFile(target.getParent(), ".image-", ".webp");
+            try {
+                ImageMagickProcessor.convertToWebpFile(inputStream, staged.toFile());
+                if (Files.size(staged) == 0) {
+                    throw new IOException("Image conversion produced no output");
+                }
+                Files.move(staged, UploadPaths.local(root, relative, false),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(staged);
+            }
         }
-
-        return targetFile;
+        return configuredRoot.resolve(relative).toFile();
     }
 
 }

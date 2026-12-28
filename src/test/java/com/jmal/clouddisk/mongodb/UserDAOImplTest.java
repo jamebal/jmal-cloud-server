@@ -1,5 +1,6 @@
 package com.jmal.clouddisk.mongodb;
 
+import com.mongodb.client.result.UpdateResult;
 import com.jmal.clouddisk.dao.impl.mongodb.UserDAOImpl;
 import com.jmal.clouddisk.dao.util.MyQuery;
 import com.jmal.clouddisk.dao.util.MyUpdate;
@@ -65,6 +66,20 @@ public class UserDAOImplTest {
 
         testUsers = Arrays.asList(testUser, testUser2);
         testIds = Arrays.asList("user-123", "user-456");
+    }
+
+    @Test
+    void updateExistingUsesAnAtomicMatchWithoutUpserting() {
+        when(mongoTemplate.updateFirst(any(Query.class), any(Update.class), eq(ConsumerDO.class)))
+                .thenReturn(UpdateResult.acknowledged(1, 1L, null), UpdateResult.acknowledged(0, 0L, null));
+        MyUpdate change = new MyUpdate().set("password", "new-hash");
+        assertTrue(userDAOImpl.updateExisting(testUser.getId(), "previous-hash", change));
+        assertFalse(userDAOImpl.updateExisting("missing-user", null, change));
+        verify(mongoTemplate, times(2)).updateFirst(queryCaptor.capture(), updateCaptor.capture(), eq(ConsumerDO.class));
+        assertEquals("previous-hash", queryCaptor.getAllValues().getFirst().getQueryObject().get("password"));
+        assertEquals(testUser.getId(), queryCaptor.getAllValues().getFirst().getQueryObject().get("_id"));
+        assertEquals("missing-user", queryCaptor.getAllValues().getLast().getQueryObject().get("_id"));
+        verify(mongoTemplate, never()).upsert(any(Query.class), any(Update.class), eq(ConsumerDO.class));
     }
 
     @Test
